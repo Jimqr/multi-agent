@@ -85,3 +85,70 @@ def test_base_path_escape_is_refused():
 def test_invalid_timeout_is_refused():
     with pytest.raises(ValueError):
         TestRunner(timeout=0)
+        
+
+def test_run_project_executes_existing_project(tmp_path):
+    project = tmp_path / "project"
+    tests_dir = project / "tests"
+    tests_dir.mkdir(parents=True)
+
+    (tests_dir / "test_existing.py").write_text(
+        "def test_existing_project():\n"
+        "    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+
+    result = TestRunner().run_project(project)
+
+    assert result.status == "passed"
+    assert result.exit_code == 0
+    assert result.isolation == "process_only"
+
+
+def test_run_project_does_not_delete_workspace(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    marker = project / "marker.txt"
+    marker.write_text("preserve me", encoding="utf-8")
+
+    (project / "test_marker.py").write_text(
+        "from pathlib import Path\n"
+        "def test_marker():\n"
+        "    assert Path('marker.txt').read_text() == 'preserve me'\n",
+        encoding="utf-8",
+    )
+
+    result = TestRunner().run_project(project)
+
+    assert result.status == "passed"
+    assert marker.read_text(encoding="utf-8") == "preserve me"
+    assert project.exists()
+
+
+def test_run_project_missing_directory_is_rejected(tmp_path):
+    with pytest.raises(RunnerError):
+        TestRunner().run_project(tmp_path / "missing")
+
+
+def test_run_project_file_is_rejected(tmp_path):
+    file_path = tmp_path / "not_a_directory"
+    file_path.write_text("hello", encoding="utf-8")
+
+    with pytest.raises(RunnerError):
+        TestRunner().run_project(file_path)
+
+
+def test_run_project_symlink_root_is_rejected(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    link = tmp_path / "project_link"
+
+    try:
+        link.symlink_to(project, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+
+    with pytest.raises(RunnerError, match="symlink"):
+        TestRunner().run_project(link)

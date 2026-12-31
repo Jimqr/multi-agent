@@ -59,6 +59,35 @@ class TestRunner:
                 self._apply(root, op.operation, op.path, op.content)
             return self._execute(root)
 
+    
+    def run_project(self, project_root: str | Path) -> CheckResult:
+        """Run pytest directly against an existing project workspace.
+
+        The caller owns the workspace lifecycle.
+        This method does not copy, modify, or delete the project.
+        """
+
+        if importlib.util.find_spec("pytest") is None:
+            raise RunnerError("pytest is not installed")
+
+        root_path = Path(project_root)
+
+        if root_path.is_symlink():
+            raise RunnerError("project root cannot be a symlink")
+
+        try:
+            root = root_path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise RunnerError(
+                f"cannot resolve project root: {exc}"
+            ) from exc
+
+        if not root.is_dir():
+            raise RunnerError("project root must be a directory")
+
+        return self._execute(root)
+
+
     def _apply(self, root: Path, operation: str, rel: str, content: str) -> None:
         try:
             check_relative_path(rel)
