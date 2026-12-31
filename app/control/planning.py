@@ -63,9 +63,33 @@ async def run_stage(
                 await _backoff(e, attempt)
             continue
 
-        orch.record_agent_attempt(project_id, stage, attempt, agent.name, output=output)
+        if (
+            output.success
+            and output.artifact is not None
+            and artifact_validator is not None
+        ):
+            errors = artifact_validator(output.artifact)
+
+            if errors:
+                output = output.model_copy(
+                    update={
+                        "success": False,
+                        "artifact": None,
+                        "validation_errors": errors,
+                    }
+                )
+
+        orch.record_agent_attempt(
+            project_id,
+            stage,
+            attempt,
+            agent.name,
+            output=output,
+        )
+
         if output.success and output.artifact is not None:
             return output.artifact
+
         reason = "; ".join(output.validation_errors)
 
     raise StageFailedError(
@@ -136,3 +160,91 @@ async def plan_tasks(
         raise PlanningFailedError(str(e)) from e
     orch.submit(project_id, Stage.AWAITING_PLAN_APPROVAL, canonical_json(plan))
     return plan
+
+async def run_stage(
+    orch: Orchestrator,
+    agent,
+    project_id: str,
+    stage: Stage,
+    task: str,
+    max_attempts: int = MAX_ATTEMPTS,
+    artifact_validator=None,
+):
+    """Run an agent until it produces a validated artifact.
+
+    Transient provider errors and validation rejections are retried.
+    Every attempt is audited against the current stage.
+    """
+
+    if max_attempts < 1:
+        raise ValueError(
+            f"max_attempts must be at least 1, got {max_attempts}"
+        )
+
+    reason = "no attempts made"
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            output = await agent.run(
+                AgentInput(task=task)
+            )
+
+        except PERMANENT_ERRORS as exc:
+            orch.record_agent_attempt(
+                project_id,
+                stage,
+                attempt,
+                agent.name,
+                error=exc,
+            )
+            raise
+
+        except ProviderError as exc:
+            orch.record_agent_attempt(
+                project_id,
+                stage,
+                attempt,
+                agent.name,
+                error=exc,
+            )
+
+            reason = str(exc)
+
+            if attempt < max_attempts:
+                await _backoff(exc, attempt)
+
+            continue
+
+        if (
+            output.success
+            and output.artifact is not None
+            and artifact_validator is not None
+        ):
+            errors = artifact_validator(output.artifact)
+
+            if errors:
+                output = output.model_copy(
+                    update={
+                        "success": False,
+                        "artifact": None,
+                        "validation_errors": errors,
+                    }
+                )
+
+        orch.record_agent_attempt(
+            project_id,
+            stage,
+            attempt,
+            agent.name,
+            output=output,
+        )
+
+        if output.success and output.artifact is not None:
+            return output.artifact
+
+        reason = "; ".join(output.validation_errors)
+
+    raise StageFailedError(
+        f"{agent.name} produced no valid artifact after "
+        f"{max_attempts} attempts: {reason}"
+    )

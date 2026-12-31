@@ -115,7 +115,6 @@ def verify_changes(
 
     return errors
 
-
 class Implementer(BaseAgent[ChangeSet]):
     """Generate proposed changes for one approved planner task."""
 
