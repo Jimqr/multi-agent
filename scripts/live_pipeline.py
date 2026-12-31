@@ -81,11 +81,13 @@ def _write(path: Path, data: dict) -> None:
 
 
 def _report(record: dict) -> None:
-    print(f"[{record['stage']}] {record['outcome']}")
+    model = f" ({record['model']})" if record.get("model") else ""
+    print(f"[{record['stage']}]{model} {record['outcome']}")
     for err in record.get("validation_errors", []):
         print(f"    - {err}")
     if record["outcome"] == "provider_error":
         print(f"    - {record['error_type']}: {record['message']}")
+
 
 
 async def main(provider_name: str) -> int:
@@ -95,19 +97,26 @@ async def main(provider_name: str) -> int:
         return EXIT_CONFIG
 
     provider = registry.get(provider_name)
-    model = registry.model_for(provider_name)
+    analyst_model = registry.model_for(provider_name, role="analyst")
+    planner_model = registry.model_for(provider_name, role="planner")
+    reviewer_model = registry.model_for(provider_name, role="reviewer")
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = RUNS_DIR / stamp / provider_name
     run_dir.mkdir(parents=True, exist_ok=False)
-    print(f"provider={provider_name} model={model} output={run_dir}")
+    print(
+        f"provider={provider_name} "
+        f"models=(analyst={analyst_model}, planner={planner_model}, reviewer={reviewer_model}) "
+        f"output={run_dir}"
+    )
 
-    analyst = RequirementsAnalyst(provider=provider, model=model)
+    analyst = RequirementsAnalyst(provider=provider, model=analyst_model)
     requirements, record = await run_stage("1-requirements", analyst, REQUEST, run_dir)
     _report(record)
     if requirements is None:
         return EXIT_FAILED
 
-    planner = TechnicalPlanner(provider=provider, model=model)
+    planner = TechnicalPlanner(provider=provider, model=planner_model)
     plan, record = await run_stage(
         "2-plan", planner, canonical_json(requirements), run_dir
     )
@@ -116,7 +125,7 @@ async def main(provider_name: str) -> int:
         return EXIT_FAILED
 
     changes = FakeBackend().implement(1)
-    reviewer = CodeReviewer(provider=provider, model=model)
+    reviewer = CodeReviewer(provider=provider, model=reviewer_model)
     review_input = canonical_json(ReviewRequest(plan=plan, changes=changes))
     _, record = await run_stage("3-review", reviewer, review_input, run_dir)
     _report(record)
