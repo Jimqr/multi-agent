@@ -11,7 +11,7 @@ from app.providers.base import (
 class StubProvider(BaseProvider):
     """Returns scripted responses in order. Exceptions in the script are raised.
 
-    Offline only. Never added to the provider registry.
+    Records the model and messages of every call. Offline only.
     """
 
     name = "stub"
@@ -19,6 +19,7 @@ class StubProvider(BaseProvider):
     def __init__(self, script: list) -> None:
         self._script = list(script)
         self.calls: list[str] = []
+        self.requests: list[list[Message]] = []
 
     async def generate(
         self,
@@ -30,6 +31,7 @@ class StubProvider(BaseProvider):
         timeout: float = 60.0,
     ) -> ProviderResponse:
         self.calls.append(model)
+        self.requests.append(list(messages))
         if not self._script:
             raise AssertionError("stub provider has no scripted response left")
         item = self._script.pop(0)
