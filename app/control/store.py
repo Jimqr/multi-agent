@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS projects (
     project_id TEXT PRIMARY KEY,
     stage TEXT NOT NULL,
     attempts INTEGER NOT NULL,
-    artifact_hashes TEXT NOT NULL
+    artifact_hashes TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS audit_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     text TEXT NOT NULL
 );
 """
+
 
 
 class ProjectExistsError(Exception):
@@ -49,6 +51,15 @@ class Store:
     def __init__(self, path: str | Path) -> None:
         self._conn = sqlite3.connect(str(path), isolation_level=None)
         self._conn.executescript(SCHEMA)
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "version" not in cols:
+            self._conn.execute(
+                "ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+            )
+
 
     def close(self) -> None:
         self._conn.close()
@@ -70,31 +81,46 @@ class Store:
             raise
 
     def commit(
-        self, expected_stage: Stage, state: ProjectState, event: AuditEvent
-    ) -> None:
+        self,
+        expected_stage: Stage,
+        state: ProjectState,
+        event: AuditEvent,
+        *,
+        expected_version: int | None = None,
+    ) -> int:
         """Persist a transition and its audit event together.
 
-        Fails if the project is missing or its persisted stage differs from
-        expected_stage. Both writes succeed or neither does.
+        Fails if the project is missing, its persisted stage differs from
+        expected_stage, or (when given) its persisted version differs from
+        expected_version. Returns the new monotonically increasing version.
         """
         self._check_same_project(state, event)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
-                "SELECT stage FROM projects WHERE project_id=?", (state.project_id,)
+                "SELECT stage, version FROM projects WHERE project_id=?",
+                (state.project_id,),
             ).fetchone()
             if row is None:
                 raise ProjectNotFoundError(state.project_id)
-            if Stage(row[0]) != expected_stage:
+            current_stage, current_version = Stage(row[0]), int(row[1])
+            if current_stage != expected_stage:
                 raise ConcurrencyError(
-                    f"expected stage {expected_stage.value}, found {row[0]}"
+                    f"expected stage {expected_stage.value}, found {current_stage.value}"
                 )
-            self._write_state(state)
+            if expected_version is not None and current_version != expected_version:
+                raise ConcurrencyError(
+                    f"expected version {expected_version}, found {current_version}"
+                )
+            new_version = current_version + 1
+            self._write_state(state, version=new_version)
             self._write_event(event)
             self._conn.execute("COMMIT")
+            return new_version
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
+
 
     def load_state(self, project_id: str) -> ProjectState | None:
         row = self._conn.execute(
@@ -122,18 +148,25 @@ class Store:
         if state.project_id != event.project_id:
             raise ValueError("State and audit event must belong to the same project")
 
-    def _write_state(self, state: ProjectState) -> None:
+    def get_version(self, project_id: str) -> int | None:
+        row = self._conn.execute(
+            "SELECT version FROM projects WHERE project_id=?", (project_id,)
+        ).fetchone()
+        return None if row is None else int(row[0])
+
+    def _write_state(self, state: ProjectState, *, version: int = 1) -> None:
         self._conn.execute(
-            "INSERT INTO projects (project_id, stage, attempts, artifact_hashes) "
-            "VALUES (?, ?, ?, ?) "
+            "INSERT INTO projects (project_id, stage, attempts, artifact_hashes, version) "
+            "VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(project_id) DO UPDATE SET "
             "stage=excluded.stage, attempts=excluded.attempts, "
-            "artifact_hashes=excluded.artifact_hashes",
+            "artifact_hashes=excluded.artifact_hashes, version=excluded.version",
             (
                 state.project_id,
                 state.stage.value,
                 state.attempts,
                 json.dumps(state.artifact_hashes, sort_keys=True),
+                version,
             ),
         )
 

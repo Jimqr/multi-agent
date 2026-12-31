@@ -120,7 +120,7 @@ def read_decision(
 def ensure_review_copy(
     root: str | Path, project_id: str, artifact_name: str, canonical_text: str
 ) -> Path:
-    """Write a readable copy of an artifact. Never overwrites an existing file.
+    """Write a readable copy of an artifact. Verifies content if it already exists.
 
     The gate binds to the canonical text in state. This copy is only for reading.
     """
@@ -138,5 +138,12 @@ def ensure_review_copy(
         with path.open("x", encoding="utf-8") as f:
             f.write(text)
     except FileExistsError:
-        pass
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise GateError(f"unreadable review copy {path}: {e}") from e
+        if existing != text:
+            raise GateError(
+                f"existing review copy for {artifact_name} is stale or modified: {path}"
+            )
     return path

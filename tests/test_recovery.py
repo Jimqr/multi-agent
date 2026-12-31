@@ -58,7 +58,8 @@ def test_existing_review_copy_is_not_overwritten(env):
     orch, store, root = env
     review = root / "p1" / "requirements.review.json"
     review.write_text("hand edited\n")
-    orch.ensure_pending_gate("p1")
+    with pytest.raises(GateError):
+        orch.ensure_pending_gate("p1")
     assert review.read_text() == "hand edited\n"
 
 
