@@ -18,7 +18,6 @@ MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
-    "gemma-4-31b",
 ]
 
 PLAN = PlannerArtifact.model_validate({
