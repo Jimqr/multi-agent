@@ -52,8 +52,8 @@ def test_default_provider_names():
     from app.providers.registry import DEFAULT_SPECS
 
     reg = ProviderRegistry(env={})
-    assert reg.names() == ["gemini", "groq", "openrouter"]
-    assert len(DEFAULT_SPECS) == 3
+    assert reg.names() == ["gemini"]
+    assert len(DEFAULT_SPECS) == 1
 
 
 # --- Lookup and key validation ---

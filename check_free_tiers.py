@@ -148,19 +148,6 @@ def check_openai_compatible(
 
 CHECKS = {
     "gemini": check_gemini,
-
-    "groq": lambda: check_openai_compatible(
-        "https://api.groq.com/openai/v1/chat/completions",
-        "GROQ_API_KEY",
-        "GROQ_MODEL",
-        token_param="max_completion_tokens",
-    ),
-
-    "openrouter": lambda: check_openai_compatible(
-        "https://openrouter.ai/api/v1/chat/completions",
-        "OPENROUTER_API_KEY",
-        "OPENROUTER_MODEL",
-    ),
 }
 
 

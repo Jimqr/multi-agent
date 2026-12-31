@@ -25,8 +25,6 @@ from dotenv import load_dotenv
 
 from app.providers.base import BaseProvider
 from app.providers.gemini import GeminiProvider
-from app.providers.groq import GroqProvider
-from app.providers.openrouter import OpenRouterProvider
 
 ProviderFactory = Callable[..., BaseProvider]
 
@@ -57,20 +55,6 @@ DEFAULT_SPECS: tuple[ProviderSpec, ...] = (
         model_env="GEMINI_MODEL",
         default_model="gemini-3.5-flash-lite",
         factory=GeminiProvider,
-    ),
-    ProviderSpec(
-        name="groq",
-        api_key_env="GROQ_API_KEY",
-        model_env="GROQ_MODEL",
-        default_model="openai/gpt-oss-20b",
-        factory=GroqProvider,
-    ),
-    ProviderSpec(
-        name="openrouter",
-        api_key_env="OPENROUTER_API_KEY",
-        model_env="OPENROUTER_MODEL",
-        default_model="openrouter/free",
-        factory=OpenRouterProvider,
     ),
 )
 
@@ -105,17 +89,27 @@ class ProviderRegistry:
         """Names of all registered providers, sorted."""
         return sorted(self._specs)
 
-    def model_for(self, name: str) -> str:
-        """Configured model for a provider: the environment override if
-        non-blank, otherwise the spec default."""
+    def model_for(self, name: str = "gemini", role: str | None = None) -> str:
+        """Configured model for a provider (and optional agent role).
+
+        When `role` is provided (e.g. "reviewer"), checks
+        `{PREFIX}_{ROLE}_MODEL` first (e.g. `GEMINI_REVIEWER_MODEL`),
+        then falls back to `{MODEL_ENV}` (e.g. `GEMINI_MODEL`), then the
+        spec default.
+        """
         spec = self._specs.get(name)
         if spec is None:
             raise UnknownProviderError(
                 f"Unknown provider {name!r}. Registered: {self.names()}"
             )
+        if role:
+            role_env = f"{name.upper()}_{role.upper()}_MODEL"
+            role_model = self._env.get(role_env, "").strip()
+            if role_model:
+                return role_model
         return self._env.get(spec.model_env, "").strip() or spec.default_model
 
-    def get(self, name: str) -> BaseProvider:
+    def get(self, name: str = "gemini") -> BaseProvider:
         """Return the configured adapter for `name`, building it once."""
         if name in self._cache:
             return self._cache[name]
