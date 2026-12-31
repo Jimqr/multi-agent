@@ -29,6 +29,7 @@ PLAN = {
             "description": "Read the path argument and open the file",
             "requirement_ids": ["FR-1"],
             "depends_on": [],
+            "files_to_read": [],
             "files_to_create": [
                 "pytest.ini",
                 "src/csv_inspector/__init__.py",
@@ -42,6 +43,9 @@ PLAN = {
             "description": "Read the header and count data rows",
             "requirement_ids": ["FR-2", "FR-3"],
             "depends_on": ["T-1"],
+            "files_to_read": [
+            "src/csv_inspector/main.py",
+            ],
             "files_to_create": [
                 "tests/test_main.py",
             ],
@@ -268,3 +272,69 @@ def test_ambiguities_are_allowed():
     data = json.loads(json.dumps(PLAN))
     data["ambiguities"] = [{"question": "Which header row?", "why_it_matters": "Column names"}]
     PlannerArtifact.model_validate(data)
+
+
+def test_duplicate_read_paths_are_rejected():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_read": ["config.py", "config.py"],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)
+
+
+def test_read_and_update_same_path_are_allowed():
+    data = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_read": ["src/main.py"],
+                "files_to_create": [],
+                "files_to_update": ["src/main.py"],
+            }
+        ],
+    }
+
+    plan = PlannerArtifact.model_validate(data)
+
+    assert plan.tasks[0].files_to_read == ["src/main.py"]
+    assert plan.tasks[0].files_to_update == ["src/main.py"]
+
+
+def test_read_and_create_same_path_are_rejected():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_read": ["src/main.py"],
+                "files_to_create": ["src/main.py"],
+                "files_to_update": [],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)
+
+
+def test_unsafe_read_path_is_rejected():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_read": ["../outside.py"],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)

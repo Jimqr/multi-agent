@@ -263,3 +263,61 @@ def test_rejects_file_creation_over_existing_descendants(tmp_path):
 
     with pytest.raises(ScopeResolutionError):
         ScopeResolver().resolve(tmp_path, plan)
+        
+def test_accepts_read_of_existing_file(tmp_path):
+    (tmp_path / "config.py").write_text("DEBUG = True\n")
+
+    plan = make_plan([
+        make_task("T-1", creates=["main.py"]),
+    ])
+    plan.tasks[0].files_to_read = ["config.py"]
+
+    result = ScopeResolver().resolve(tmp_path, plan)
+
+    assert result.for_task("T-1").files_to_read == ("config.py",)
+
+
+def test_accepts_read_of_file_created_by_dependency(tmp_path):
+    plan = make_plan([
+        make_task("T-1", creates=["helper.py"]),
+        make_task(
+            "T-2",
+            creates=["main.py"],
+            depends_on=["T-1"],
+        ),
+    ])
+
+    plan.tasks[1].files_to_read = ["helper.py"]
+
+    result = ScopeResolver().resolve(tmp_path, plan)
+
+    assert result.for_task("T-2").files_to_read == ("helper.py",)
+
+
+def test_rejects_read_of_file_created_by_unrelated_task(tmp_path):
+    plan = make_plan([
+        make_task("T-1", creates=["helper.py"]),
+        make_task("T-2", creates=["main.py"]),
+    ])
+
+    plan.tasks[1].files_to_read = ["helper.py"]
+
+    with pytest.raises(
+        ScopeResolutionError,
+        match="which is not a dependency",
+    ):
+        ScopeResolver().resolve(tmp_path, plan)
+
+
+def test_rejects_read_of_missing_file(tmp_path):
+    plan = make_plan([
+        make_task("T-1", creates=["main.py"]),
+    ])
+
+    plan.tasks[0].files_to_read = ["missing.py"]
+
+    with pytest.raises(
+        ScopeResolutionError,
+        match="cannot read missing file",
+    ):
+        ScopeResolver().resolve(tmp_path, plan)

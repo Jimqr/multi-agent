@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import os
@@ -18,6 +19,7 @@ class TaskScope:
     task_id: str
     files_to_create: tuple[str, ...]
     files_to_update: tuple[str, ...]
+    files_to_read: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,11 +76,44 @@ class ScopeResolver:
             for dependency in dependencies:
                 task_ancestors.update(ancestors[dependency])
 
+            read_paths: list[str] = []
             create_paths: list[str] = []
             update_paths: list[str] = []
 
+            # Read permissions are checked against the current virtual
+            # project state, before this task's new files are registered.
+            for path in task.files_to_read:
+                normalized = self._validate_path(root, path)
+
+                self._check_virtual_path(
+                    normalized,
+                    virtual_files,
+                    creating=False,
+                )
+
+                if normalized not in virtual_files:
+                    raise ScopeResolutionError(
+                        f"{task.id} cannot read missing file: "
+                        f"{normalized}"
+                    )
+
+                creator = creators.get(normalized)
+
+                if (
+                    creator is not None
+                    and creator not in task_ancestors
+                ):
+                    raise ScopeResolutionError(
+                        f"{task.id} cannot read {normalized}: "
+                        f"it was created by {creator}, which is not "
+                        "a dependency"
+                    )
+
+                read_paths.append(normalized)
+
             for path in task.files_to_create:
                 normalized = self._validate_path(root, path)
+
                 self._check_virtual_path(
                     normalized,
                     virtual_files | set(create_paths),
@@ -95,6 +130,7 @@ class ScopeResolver:
 
             for path in task.files_to_update:
                 normalized = self._validate_path(root, path)
+
                 self._check_virtual_path(
                     normalized,
                     virtual_files,
@@ -109,7 +145,10 @@ class ScopeResolver:
 
                 creator = creators.get(normalized)
 
-                if creator is not None and creator not in task_ancestors:
+                if (
+                    creator is not None
+                    and creator not in task_ancestors
+                ):
                     raise ScopeResolutionError(
                         f"{task.id} cannot update {normalized}: "
                         f"it was created by {creator}, which is not "
@@ -118,6 +157,8 @@ class ScopeResolver:
 
                 update_paths.append(normalized)
 
+            # Register new files only after validating this task's reads
+            # and updates. Later dependent tasks can then access them.
             for path in create_paths:
                 virtual_files.add(path)
                 creators[path] = task.id
@@ -129,6 +170,7 @@ class ScopeResolver:
                     task_id=task.id,
                     files_to_create=tuple(create_paths),
                     files_to_update=tuple(update_paths),
+                    files_to_read=tuple(read_paths),
                 )
             )
 
@@ -159,9 +201,13 @@ class ScopeResolver:
         if creating:
             prefix = path + "/"
 
-            if any(existing.startswith(prefix) for existing in virtual_files):
+            if any(
+                existing.startswith(prefix)
+                for existing in virtual_files
+            ):
                 raise ScopeResolutionError(
-                    f"file path conflicts with existing descendants: {path}"
+                    f"file path conflicts with existing descendants: "
+                    f"{path}"
                 )
 
     @staticmethod
