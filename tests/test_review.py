@@ -22,6 +22,13 @@ from test_planner import PLAN, approve, make_planner, scope_approved
 PROJECT = "csv-inspector"
 CHANGES = FakeBackend().implement(1)
 
+TRACE = [{
+    "task_id": "T-1",
+    "case": "blank line ['']",
+    "trace": "traced",
+    "matches_requirement": True,
+}]
+
 APPROVE = {
     "verdict": "approve",
     "summary": "Changes match the plan",
@@ -39,6 +46,10 @@ BAD_PATH = {
     "summary": "Problem in another file",
     "findings": [{"severity": "major", "path": "src/other.py", "message": "wrong file"}],
 }
+
+
+def as_draft(payload: dict) -> str:
+    return json.dumps({"edge_case_traces": TRACE, **payload})
 
 
 def make_reviewer(provider):
@@ -83,7 +94,7 @@ def flow(tmp_path):
 
 def test_approve_moves_to_testing_with_evidence(flow):
     store, orch = flow
-    result = review(orch, [json.dumps(APPROVE)])
+    result = review(orch, [as_draft(APPROVE)])
     assert result.verdict == "approve"
     assert store.load_state(PROJECT).stage is Stage.TESTING
 
@@ -96,7 +107,7 @@ def test_approve_moves_to_testing_with_evidence(flow):
 
 def test_request_changes_returns_to_implementation(flow):
     store, orch = flow
-    review(orch, [json.dumps(REQUEST_CHANGES)])
+    review(orch, [as_draft(REQUEST_CHANGES)])
     state = store.load_state(PROJECT)
     assert state.stage is Stage.IMPLEMENTING
     assert state.attempts == 1
@@ -104,17 +115,17 @@ def test_request_changes_returns_to_implementation(flow):
 
 def test_review_rounds_are_capped(flow):
     store, orch = flow
-    review(orch, [json.dumps(REQUEST_CHANGES)])
+    review(orch, [as_draft(REQUEST_CHANGES)])
     orch.advance(PROJECT, Stage.REVIEWING)
-    review(orch, [json.dumps(REQUEST_CHANGES)])
+    review(orch, [as_draft(REQUEST_CHANGES)])
     orch.advance(PROJECT, Stage.REVIEWING)
-    review(orch, [json.dumps(REQUEST_CHANGES)])
+    review(orch, [as_draft(REQUEST_CHANGES)])
     assert store.load_state(PROJECT).stage is Stage.FAILED
 
 
 def test_finding_with_unknown_path_is_rejected_and_retried(flow):
     store, orch = flow
-    review(orch, [json.dumps(BAD_PATH), json.dumps(APPROVE)])
+    review(orch, [as_draft(BAD_PATH), as_draft(APPROVE)])
     assert reviewer_outcomes(store) == ["rejected", "validated"]
     assert store.load_state(PROJECT).stage is Stage.TESTING
 
@@ -122,7 +133,7 @@ def test_finding_with_unknown_path_is_rejected_and_retried(flow):
 def test_exhausted_reviewer_fails_the_project(flow):
     store, orch = flow
     with pytest.raises(ReviewFailedError):
-        review(orch, [json.dumps(BAD_PATH)] * 3)
+        review(orch, [as_draft(BAD_PATH)] * 3)
     assert store.load_state(PROJECT).stage is Stage.FAILED
 
 

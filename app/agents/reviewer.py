@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.base import BaseAgent
 from app.agents.planner import PlannerArtifact
 from app.agents.schemas import AgentInput, AgentOutput
-from app.backends.schemas import ChangeSet, ReviewResult
+from app.backends.schemas import ChangeSet, Finding, ReviewResult
 
 
 class ReviewRequest(BaseModel):
@@ -17,6 +18,40 @@ class ReviewRequest(BaseModel):
 
     plan: PlannerArtifact
     changes: ChangeSet
+
+
+class EdgeCaseTrace(BaseModel):
+    """A concrete hand-trace of one edge case against the proposed code."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    task_id: str
+    case: str = Field(description="Concrete input, e.g. blank line [''] or empty CSV.")
+    trace: str = Field(
+        description="Line-by-line execution trace through the actual code."
+    )
+    matches_requirement: bool
+
+
+class ReviewDraft(BaseModel):
+    """Trace-first structured output so the model reasons before deciding verdict."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    edge_case_traces: list[EdgeCaseTrace] = Field(
+        min_length=1,
+        description="Hand-trace at least one edge case per task before listing findings.",
+    )
+    findings: list[Finding]
+    summary: str
+    verdict: Literal["approve", "request_changes"]
+
+    def to_result(self) -> ReviewResult:
+        return ReviewResult(
+            verdict=self.verdict,
+            summary=self.summary,
+            findings=self.findings,
+        )
 
 
 def render_for_review(request: ReviewRequest) -> str:
@@ -53,27 +88,29 @@ def verify_findings(review: ReviewResult, changes: ChangeSet) -> list[str]:
     ]
 
 
-class CodeReviewer(BaseAgent[ReviewResult]):
+class CodeReviewer(BaseAgent[ReviewDraft]):
     name = "code_reviewer"
-    artifact_model = ReviewResult
+    artifact_model = ReviewDraft
     max_tokens = 2048
     system_prompt = (
         "You are a Code Reviewer in a software development pipeline. "
         "You receive an approved technical plan and a set of proposed files. "
         "Decide whether the changes correctly implement each task.\n\n"
         "Rules:\n"
-        "1. For each task, read the implementation and the tests. Trace the code by hand "
-        "for at least one edge case the task implies, such as empty input, header-only "
-        "input, blank lines, or missing files. Report any behavior that does not match "
-        "what the task requires.\n"
+        "1. First populate edge_case_traces. For each task, trace the actual code "
+        "line by line for concrete edge cases implied by the task (such as empty input, "
+        "header-only input, whitespace/blank lines like '' or [''], or missing files). "
+        "Check Python truthiness carefully (for example, `bool([''])` is True, not False).\n"
         "2. Check whether each test asserts the behavior the task requires. A test that "
         "would still pass with a wrong implementation is a major finding.\n"
-        "3. Use severity blocker for defects that make a task incorrect, major for "
-        "significant problems or weak tests, and minor for style or polish.\n"
+        "3. Next populate findings. Any edge_case_trace where matches_requirement is false "
+        "must produce a blocker or major finding. Use severity blocker for defects that "
+        "make a task incorrect, major for significant problems or weak tests, and minor "
+        "for style or polish.\n"
         "4. Give the file path for each finding when it concerns a specific file. "
         "Use only paths listed under PROPOSED CHANGES.\n"
-        "5. Verdict approve only when there are no blocker or major findings. "
-        "Verdict request_changes requires at least one blocker or major finding.\n"
+        "5. Finally set verdict. Verdict approve only when there are no blocker or major "
+        "findings. Verdict request_changes requires at least one blocker or major finding.\n"
         "6. Do not return modified files or code. Return only the review artifact."
     )
 
@@ -81,10 +118,12 @@ class CodeReviewer(BaseAgent[ReviewResult]):
         request = ReviewRequest.model_validate_json(agent_input.task)
         output = await super().run(AgentInput(task=render_for_review(request)))
         if not output.success or output.artifact is None:
-            return output
-        errors = verify_findings(output.artifact, request.changes)
-        if not errors:
-            return output
-        return output.model_copy(
-            update={"success": False, "artifact": None, "validation_errors": errors}
-        )
+            return output  # type: ignore[return-value]
+
+        result = output.artifact.to_result()
+        errors = verify_findings(result, request.changes)
+        if errors:
+            return output.model_copy(
+                update={"success": False, "artifact": None, "validation_errors": errors}
+            )  # type: ignore[return-value]
+        return output.model_copy(update={"artifact": result})  # type: ignore[return-value]
