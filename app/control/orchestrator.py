@@ -87,6 +87,51 @@ class Orchestrator:
         gates.write_pending(self._approvals, project_id, gate, digest)
         return working
         
+        
+    def record_agent_attempt(self, project_id: str, attempt: int, agent_name: str, *, output=None, error=None,) -> None:
+        """Audit one planning attempt. Only valid in the planning stage.
+    
+        Pass exactly one of output (the agent returned) or error (a provider
+        failure). The stage does not change. The raw model text is stored as
+        a hash, not as content.
+        """
+        current = self.load(project_id)
+        if current.stage is not Stage.PLANNING:
+            raise IllegalTransitionError("agent attempts are recorded in the planning stage")
+        if (output is None) == (error is None):
+            raise ValueError("pass exactly one of output or error")
+    
+        if output is not None:
+            payload = {
+                "agent": agent_name,
+                "attempt": attempt,
+                "outcome": "validated" if output.success else "rejected",
+                "provider": output.provider,
+                "model": output.model,
+                "validation_errors": list(output.validation_errors),
+                "raw_response_sha256": sha256_text(output.raw_response),
+                "input_tokens": output.input_tokens,
+                "output_tokens": output.output_tokens,
+                "request_id": output.request_id,
+            }
+        else:
+            payload = {
+                "agent": agent_name,
+                "attempt": attempt,
+                "outcome": "provider_error",
+                "error_type": type(error).__name__,
+                "provider": error.provider,
+                "model": error.model,
+                "status_code": error.status_code,
+                "message": error.message,
+            }
+    
+        self._store.commit(
+            current.stage,
+            copy.deepcopy(current),
+            AuditEvent(project_id, "agent_attempt", ACTOR, payload),
+        )
+        
     def record_check(self, project_id: str, result: CheckResult) -> None:
         """Audit a verification run. Only valid in the testing stage.
     
