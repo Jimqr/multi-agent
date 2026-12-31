@@ -13,7 +13,7 @@ from app.control.state import (
     Stage,
 )
 from app.control.store import Store
-
+from app.backends.schemas import CheckResult
 
 ACTOR = "orchestrator"
 HUMAN = "human"
@@ -86,6 +86,34 @@ class Orchestrator:
         working = self._move(project_id, target, artifact=(name, digest))
         gates.write_pending(self._approvals, project_id, gate, digest)
         return working
+        
+    def record_check(self, project_id: str, result: CheckResult) -> None:
+        """Audit a verification run. Only valid in the testing stage.
+    
+        The stage does not change. The event is written in the same
+        transaction as a no-op state commit, so the expected-stage check still
+        applies.
+        """
+        current = self.load(project_id)
+        if current.stage is not Stage.TESTING:
+            raise IllegalTransitionError("checks run only in the testing stage")
+        self._store.commit(
+            current.stage,
+            copy.deepcopy(current),
+            AuditEvent(
+                project_id,
+                "check_completed",
+                ACTOR,
+                {
+                    "stage": current.stage.value,
+                    "status": result.status,
+                    "exit_code": result.exit_code,
+                    "isolation": result.isolation,
+                    "stdout_truncated": result.stdout_truncated,
+                    "stderr_truncated": result.stderr_truncated,
+                },
+            ),
+        )
 
     def reject(self, project_id: str, reason: str) -> ProjectState:
         """Explicitly reject a project. Only a human can do this.

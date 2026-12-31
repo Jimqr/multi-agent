@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import json
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+MAX_PATH_CHARS = 200
+MAX_FILE_CHARS = 200_000
+MAX_CHANGES = 100
+
+
+def check_relative_path(path: str) -> str:
+    """Return a normalized relative path, or raise ValueError."""
+    if not path or len(path) > MAX_PATH_CHARS:
+        raise ValueError(f"path must be 1 to {MAX_PATH_CHARS} characters")
+    if "\x00" in path or "\\" in path or path.endswith("/"):
+        raise ValueError(f"unsafe path: {path!r}")
+    posix = PurePosixPath(path)
+    windows = PureWindowsPath(path)
+    if posix.is_absolute() or windows.is_absolute() or windows.drive:
+        raise ValueError(f"path must be relative: {path!r}")
+    if not posix.parts or any(part in ("..", ".git") for part in posix.parts):
+        raise ValueError(f"unsafe path: {path!r}")
+    return str(posix)
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class FileOperation(_Strict):
+    operation: Literal["create", "update"]
+    path: str
+    content: str = Field(max_length=MAX_FILE_CHARS)
+
+    @field_validator("path")
+    @classmethod
+    def _valid_path(cls, value: str) -> str:
+        return check_relative_path(value)
+
+
+class ChangeSet(_Strict):
+    changes: list[FileOperation] = Field(min_length=1, max_length=MAX_CHANGES)
+
+    @model_validator(mode="after")
+    def _no_duplicate_paths(self) -> "ChangeSet":
+        paths = [c.path for c in self.changes]
+        if len(paths) != len(set(paths)):
+            raise ValueError("duplicate paths in change set")
+        return self
+
+
+class ReviewResult(_Strict):
+    verdict: Literal["approve", "request_changes"]
+    notes: list[str] = Field(default_factory=list, max_length=20)
+
+
+class RequirementsDoc(_Strict):
+    requirements: list[str] = Field(min_length=1)
+    acceptance_criteria: list[str] = Field(min_length=1)
+
+
+class PlanDoc(_Strict):
+    tasks: list[str] = Field(min_length=1)
+
+
+class CheckResult(_Strict):
+    status: Literal["passed", "failed", "timeout"]
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    stdout_truncated: bool
+    stderr_truncated: bool
+    isolation: Literal["process_only"]
+
+
+class MergeCandidate(_Strict):
+    """Everything the merge approval covers. Hashed as one unit."""
+
+    changes: ChangeSet
+    review: ReviewResult
+    test: CheckResult
+
+
+def canonical_json(model: BaseModel) -> str:
+    """Deterministic serialization. The artifact hash is computed over this."""
+    return json.dumps(
+        model.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    )
