@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import re
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.agents.base import BaseAgent
+from app.agents.requirements import Ambiguity, RequirementsArtifact
+from app.agents.schemas import AgentInput, AgentOutput
+
+TASK_ID = re.compile(r"T-[1-9]\d*")
+REQUIREMENT_ID = re.compile(r"(?:FR|NFR)-[1-9]\d*")
+
+
+class _ArtifactModel(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class Task(_ArtifactModel):
+    id: str
+    title: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    requirement_ids: list[str] = Field(min_length=1)
+    depends_on: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_task(self) -> "Task":
+        if not TASK_ID.fullmatch(self.id):
+            raise ValueError(f"task id must look like T-1, got {self.id!r}")
+        for rid in self.requirement_ids:
+            if not REQUIREMENT_ID.fullmatch(rid):
+                raise ValueError(f"requirement id must look like FR-1 or NFR-1, got {rid!r}")
+        if len(set(self.requirement_ids)) != len(self.requirement_ids):
+            raise ValueError(f"{self.id} lists a requirement more than once")
+        if len(set(self.depends_on)) != len(self.depends_on):
+            raise ValueError(f"{self.id} lists a dependency more than once")
+        if self.id in self.depends_on:
+            raise ValueError(f"{self.id} cannot depend on itself")
+        return self
+
+
+class PlannerArtifact(_ArtifactModel):
+    summary: str = Field(min_length=1)
+    tasks: list[Task] = Field(min_length=1)
+    ambiguities: list[Ambiguity] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "PlannerArtifact":
+        ids = [t.id for t in self.tasks]
+        if len(ids) != len(set(ids)):
+            raise ValueError("task ids must be unique")
+        seen: set[str] = set()
+        for task in self.tasks:
+            for dep in task.depends_on:
+                if dep not in seen:
+                    raise ValueError(
+                        f"{task.id} depends on {dep}, which must be listed earlier"
+                    )
+            seen.add(task.id)
+        return self
+
+
+def verify_coverage(plan: PlannerArtifact, requirements: RequirementsArtifact) -> list[str]:
+    """Strict coverage: no unknown references, and every approved requirement covered."""
+    approved = {
+        r.id
+        for r in requirements.functional_requirements
+        + requirements.non_functional_requirements
+    }
+    errors: list[str] = []
+    for task in plan.tasks:
+        unknown = [rid for rid in task.requirement_ids if rid not in approved]
+        if unknown:
+            errors.append(f"{task.id} references unapproved requirement(s): {', '.join(unknown)}")
+    covered = {rid for task in plan.tasks for rid in task.requirement_ids}
+    uncovered = sorted(approved - covered)
+    if uncovered:
+        errors.append("approved requirements not covered by any task: " + ", ".join(uncovered))
+    return errors
+
+
+class TechnicalPlanner(BaseAgent[PlannerArtifact]):
+    name = "technical_planner"
+    artifact_model = PlannerArtifact
+    max_tokens = 2048
+    system_prompt = (
+        "You are a Technical Planner in a software development pipeline. "
+        "You receive a JSON requirements artifact that a human has already approved. "
+        "Produce an ordered list of implementation tasks.\n\n"
+        "Rules:\n"
+        "1. Use only the approved requirements. Do not add features, requirements, "
+        "or constraints that are not in the input.\n"
+        "2. Every approved requirement ID must appear in at least one task's requirement_ids.\n"
+        "3. Use only requirement IDs that appear in the input.\n"
+        "4. Task IDs are T-1, T-2, and so on. A task may depend only on tasks listed "
+        "before it.\n"
+        "5. If something needed for a task is missing from the requirements, report it "
+        "under ambiguities as a question. Do not guess.\n"
+        "6. Return only the JSON artifact."
+    )
+
+    async def run(self, agent_input: AgentInput) -> AgentOutput[PlannerArtifact]:
+        output = await super().run(agent_input)
+        if not output.success or output.artifact is None:
+            return output
+        requirements = RequirementsArtifact.model_validate_json(agent_input.task)
+        errors = verify_coverage(output.artifact, requirements)
+        if not errors:
+            return output
+        return output.model_copy(
+            update={"success": False, "artifact": None, "validation_errors": errors}
+        )

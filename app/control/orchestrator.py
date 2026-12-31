@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
+from app.backends.schemas import CheckResult
 from app.control import gates
 from app.control.audit import AuditEvent, sha256_text
 from app.control.gates import GateError, GateRecord, GateRejected
@@ -13,7 +14,7 @@ from app.control.state import (
     Stage,
 )
 from app.control.store import Store
-from app.backends.schemas import CheckResult
+
 
 ACTOR = "orchestrator"
 HUMAN = "human"
@@ -37,11 +38,11 @@ class Orchestrator:
     - Only legal transitions are attempted.
     - Leaving an approval stage requires an approved gate bound to the
       artifact hash recorded for that stage.
-    - Entering an approval stage goes through submit().
-    - Rejection goes through reject(), never through advance().
+    - Entering an approval stage goes through submit(), which stores the
+      artifact content, records its hash, and opens the gate.
+    - Rejection goes through reject() or a rejected gate, never advance().
     - State changes only through Store.commit(), which writes the audit
       event in the same transaction and checks the expected stage.
-    - Callers get a new ProjectState; the database is the source of truth.
     """
 
     def __init__(self, store: Store, approvals_root: str | Path) -> None:
@@ -74,98 +75,40 @@ class Orchestrator:
     ) -> ProjectState:
         """Enter an approval stage with an artifact and open its gate.
 
-        If the gate file can't be written after the commit, the project is
-        in the approval stage with no pending file. Call ensure_pending_gate()
-        to repair it. Nothing is approved by mistake.
+        The artifact text is stored by digest before the transition. If the
+        gate files can't be written afterwards, ensure_pending_gate() repairs
+        them from the stored content.
         """
         gate = STAGE_GATE.get(target)
         if gate is None:
             raise ValueError(f"{target.value} is not an approval stage")
         name = GATE_ARTIFACT[gate]
         digest = sha256_text(artifact_text)
+        self._store.put_artifact(digest, artifact_text)
         working = self._move(project_id, target, artifact=(name, digest))
         gates.write_pending(self._approvals, project_id, gate, digest)
+        gates.ensure_review_copy(self._approvals, project_id, name, artifact_text)
         return working
-        
-        
-    def record_agent_attempt(self, project_id: str, attempt: int, agent_name: str, *, output=None, error=None,) -> None:
-        """Audit one planning attempt. Only valid in the planning stage.
-    
-        Pass exactly one of output (the agent returned) or error (a provider
-        failure). The stage does not change. The raw model text is stored as
-        a hash, not as content.
+
+    def approved_text(self, project_id: str, gate: str) -> str:
+        """Return the artifact text behind an approved gate.
+
+        Raises GateNotApproved or GateRejected if the gate isn't approved, so
+        downstream agents can never consume unapproved content.
         """
-        current = self.load(project_id)
-        if current.stage is not Stage.PLANNING:
-            raise IllegalTransitionError("agent attempts are recorded in the planning stage")
-        if (output is None) == (error is None):
-            raise ValueError("pass exactly one of output or error")
-    
-        if output is not None:
-            payload = {
-                "agent": agent_name,
-                "attempt": attempt,
-                "outcome": "validated" if output.success else "rejected",
-                "provider": output.provider,
-                "model": output.model,
-                "validation_errors": list(output.validation_errors),
-                "raw_response_sha256": sha256_text(output.raw_response),
-                "input_tokens": output.input_tokens,
-                "output_tokens": output.output_tokens,
-                "request_id": output.request_id,
-            }
-        else:
-            payload = {
-                "agent": agent_name,
-                "attempt": attempt,
-                "outcome": "provider_error",
-                "error_type": type(error).__name__,
-                "provider": error.provider,
-                "model": error.model,
-                "status_code": error.status_code,
-                "message": error.message,
-            }
-    
-        self._store.commit(
-            current.stage,
-            copy.deepcopy(current),
-            AuditEvent(project_id, "agent_attempt", ACTOR, payload),
-        )
-        
-    def record_check(self, project_id: str, result: CheckResult) -> None:
-        """Audit a verification run. Only valid in the testing stage.
-    
-        The stage does not change. The event is written in the same
-        transaction as a no-op state commit, so the expected-stage check still
-        applies.
-        """
-        current = self.load(project_id)
-        if current.stage is not Stage.TESTING:
-            raise IllegalTransitionError("checks run only in the testing stage")
-        self._store.commit(
-            current.stage,
-            copy.deepcopy(current),
-            AuditEvent(
-                project_id,
-                "check_completed",
-                ACTOR,
-                {
-                    "stage": current.stage.value,
-                    "status": result.status,
-                    "exit_code": result.exit_code,
-                    "isolation": result.isolation,
-                    "stdout_truncated": result.stdout_truncated,
-                    "stderr_truncated": result.stderr_truncated,
-                },
-            ),
-        )
+        state = self.load(project_id)
+        name = GATE_ARTIFACT[gate]
+        digest = state.artifact_hashes.get(name)
+        if digest is None:
+            raise GateError(f"no {name} artifact recorded")
+        gates.read_decision(self._approvals, project_id, gate, digest)
+        text = self._store.get_artifact(digest)
+        if text is None:
+            raise GateError(f"content for approved {name} is missing")
+        return text
 
     def reject(self, project_id: str, reason: str) -> ProjectState:
-        """Explicitly reject a project. Only a human can do this.
-    
-        Allowed from any stage that permits rejection, including PLANNING.
-        The reason is required and recorded in the audit event.
-        """
+        """Explicitly reject a project. Recorded as a human action."""
         if not reason or not reason.strip():
             raise ValueError("a rejection needs a non-empty reason")
         current = self.load(project_id)
@@ -192,19 +135,105 @@ class Orchestrator:
         )
         return working
 
-    def ensure_pending_gate(self, project_id: str) -> Path | None:
-        """Repair a missing pending gate for the current approval stage.
+    def record_check(self, project_id: str, result: CheckResult) -> None:
+        """Audit a verification run. Only valid in the testing stage."""
+        current = self.load(project_id)
+        if current.stage is not Stage.TESTING:
+            raise IllegalTransitionError("checks run only in the testing stage")
+        self._store.commit(
+            current.stage,
+            copy.deepcopy(current),
+            AuditEvent(
+                project_id,
+                "check_completed",
+                ACTOR,
+                {
+                    "stage": current.stage.value,
+                    "status": result.status,
+                    "exit_code": result.exit_code,
+                    "isolation": result.isolation,
+                    "stdout_truncated": result.stdout_truncated,
+                    "stderr_truncated": result.stderr_truncated,
+                },
+            ),
+        )
 
-        Returns the gate path, or None if the project isn't waiting on a gate.
-        An existing decision is never changed.
+    def record_agent_attempt(
+        self,
+        project_id: str,
+        stage: Stage,
+        attempt: int,
+        agent_name: str,
+        *,
+        output=None,
+        error=None,
+    ) -> None:
+        """Audit one agent attempt. The stage does not change.
+
+        stage must be the project's current stage, so an attempt is always
+        recorded against the stage it belongs to. Raw model text is stored
+        as a hash.
+        """
+        current = self.load(project_id)
+        if current.stage is not stage:
+            raise IllegalTransitionError(
+                f"{agent_name} attempts belong to {stage.value}; "
+                f"project is in {current.stage.value}"
+            )
+        if (output is None) == (error is None):
+            raise ValueError("pass exactly one of output or error")
+
+        if output is not None:
+            payload = {
+                "stage": stage.value,
+                "agent": agent_name,
+                "attempt": attempt,
+                "outcome": "validated" if output.success else "rejected",
+                "provider": output.provider,
+                "model": output.model,
+                "validation_errors": list(output.validation_errors),
+                "raw_response_sha256": sha256_text(output.raw_response),
+                "input_tokens": output.input_tokens,
+                "output_tokens": output.output_tokens,
+                "request_id": output.request_id,
+            }
+        else:
+            payload = {
+                "stage": stage.value,
+                "agent": agent_name,
+                "attempt": attempt,
+                "outcome": "provider_error",
+                "error_type": type(error).__name__,
+                "provider": error.provider,
+                "model": error.model,
+                "status_code": error.status_code,
+                "message": error.message,
+            }
+
+        self._store.commit(
+            current.stage,
+            copy.deepcopy(current),
+            AuditEvent(project_id, "agent_attempt", ACTOR, payload),
+        )
+
+    def ensure_pending_gate(self, project_id: str) -> Path | None:
+        """Repair the gate file and review copy for the current approval stage.
+
+        Rebuilds both from the stored artifact. Never changes an existing
+        decision or an existing review copy.
         """
         state = self.load(project_id)
         gate = STAGE_GATE.get(state.stage)
         if gate is None:
             return None
-        digest = state.artifact_hashes.get(GATE_ARTIFACT[gate])
+        name = GATE_ARTIFACT[gate]
+        digest = state.artifact_hashes.get(name)
         if digest is None:
             raise GateError(f"{state.stage.value} has no recorded artifact")
+        text = self._store.get_artifact(digest)
+        if text is None:
+            raise GateError(f"content for {name} is missing; cannot repair")
+        gates.ensure_review_copy(self._approvals, project_id, name, text)
         return gates.ensure_pending(self._approvals, project_id, gate, digest)
 
     # Internal
@@ -229,11 +258,7 @@ class Orchestrator:
             except GateRejected as e:
                 self._record_gate_rejection(current, gate, e.record)
                 raise
-            payload.update(
-                gate=gate,
-                decision=record.decision,
-                reviewer=record.reviewer,
-            )
+            payload.update(gate=gate, decision=record.decision, reviewer=record.reviewer)
 
         working = copy.deepcopy(current)
         working.transition(target)
@@ -250,10 +275,10 @@ class Orchestrator:
         return working
 
     def _check_gate(self, state: ProjectState, gate: str) -> GateRecord:
-        artifact = GATE_ARTIFACT[gate]
-        expected = state.artifact_hashes.get(artifact)
+        name = GATE_ARTIFACT[gate]
+        expected = state.artifact_hashes.get(name)
         if expected is None:
-            raise GateError(f"no {artifact} artifact recorded for the {gate} gate")
+            raise GateError(f"no {name} artifact recorded for the {gate} gate")
         return gates.read_decision(self._approvals, state.project_id, gate, expected)
 
     def _record_gate_rejection(

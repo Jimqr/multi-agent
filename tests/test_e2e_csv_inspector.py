@@ -1,3 +1,10 @@
+import asyncio
+
+from app.control.planning import plan_requirements, plan_tasks
+from app.providers.stub import StubProvider
+from test_planner import PLAN, make_planner
+from test_planning import REQUEST, VALID, make_analyst
+
 import json
 
 import pytest
@@ -50,9 +57,13 @@ def env(tmp_path):
 def _through_plan_approval(orch, root, backend):
     orch.create_project(PROJECT)
     orch.advance(PROJECT, Stage.PLANNING)
-    orch.submit(PROJECT, Stage.AWAITING_SCOPE_APPROVAL, canonical_json(backend.requirements()))
+    asyncio.run(plan_requirements(
+        orch, make_analyst(StubProvider([json.dumps(VALID)])), PROJECT, REQUEST,
+    ))
     approve(root, "scope")
-    orch.submit(PROJECT, Stage.AWAITING_PLAN_APPROVAL, canonical_json(backend.plan()))
+    asyncio.run(plan_tasks(
+        orch, make_planner(StubProvider([json.dumps(PLAN)])), PROJECT,
+    ))
     approve(root, "plan")
 
 

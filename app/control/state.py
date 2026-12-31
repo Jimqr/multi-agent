@@ -21,7 +21,7 @@ class Stage(str, Enum):
 ALLOWED_TRANSITIONS: dict[Stage, frozenset[Stage]] = {
     Stage.CREATED: frozenset({Stage.PLANNING, Stage.FAILED}),
     Stage.PLANNING: frozenset({Stage.AWAITING_SCOPE_APPROVAL, Stage.REJECTED, Stage.FAILED}),
-    Stage.AWAITING_SCOPE_APPROVAL: frozenset({Stage.AWAITING_PLAN_APPROVAL, Stage.REJECTED}),
+    Stage.AWAITING_SCOPE_APPROVAL: frozenset({Stage.AWAITING_PLAN_APPROVAL, Stage.REJECTED, Stage.FAILED}),
     Stage.AWAITING_PLAN_APPROVAL: frozenset({Stage.IMPLEMENTING, Stage.REJECTED}),
     Stage.IMPLEMENTING: frozenset({Stage.REVIEWING, Stage.FAILED}),
     Stage.REVIEWING: frozenset({Stage.TESTING, Stage.IMPLEMENTING, Stage.FAILED}),

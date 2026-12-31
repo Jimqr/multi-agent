@@ -116,3 +116,27 @@ def read_decision(
     if decision == "rejected":
         raise GateRejected(record)
     return record
+    
+def ensure_review_copy(
+    root: str | Path, project_id: str, artifact_name: str, canonical_text: str
+) -> Path:
+    """Write a readable copy of an artifact. Never overwrites an existing file.
+
+    The gate binds to the canonical text in state. This copy is only for reading.
+    """
+    for part in (project_id, artifact_name):
+        if not _SAFE_NAME.match(part):
+            raise ValueError(f"unsafe name: {part!r}")
+    path = Path(root) / project_id / f"{artifact_name}.review.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(canonical_text)
+        text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    except json.JSONDecodeError:
+        text = canonical_text if canonical_text.endswith("\n") else canonical_text + "\n"
+    try:
+        with path.open("x", encoding="utf-8") as f:
+            f.write(text)
+    except FileExistsError:
+        pass
+    return path

@@ -55,13 +55,11 @@ def make_analyst(provider):
     # ASSUMPTION: adjust this one line to BaseAgent's real constructor.
     return RequirementsAnalyst(provider=provider, model="stub-model")
 
-
 def plan(orch, root, script, max_attempts=3):
     agent = make_analyst(StubProvider(script))
     return asyncio.run(
-        plan_requirements(orch, agent, PROJECT, REQUEST, root, max_attempts=max_attempts)
+        plan_requirements(orch, agent, PROJECT, REQUEST, max_attempts=max_attempts)
     )
-
 
 def outcomes(store):
     return [
@@ -154,5 +152,6 @@ def test_planning_requires_planning_stage(tmp_path):
     orch.create_project("other")
     agent = make_analyst(StubProvider([json.dumps(VALID)]))
     with pytest.raises(IllegalTransitionError):
-        asyncio.run(plan_requirements(orch, agent, "other", REQUEST, tmp_path / "approvals"))
+        asyncio.run(plan_requirements(orch, agent, "other", REQUEST))
     store.close()
+    

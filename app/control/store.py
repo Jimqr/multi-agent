@@ -4,9 +4,8 @@ import json
 import sqlite3
 from pathlib import Path
 
-from app.control.audit import AuditEvent
 from app.control.state import ProjectState, Stage
-
+from app.control.audit import AuditEvent, sha256_text
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -19,6 +18,10 @@ CREATE TABLE IF NOT EXISTS audit_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT NOT NULL,
     event_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+    sha256 TEXT PRIMARY KEY,
+    text TEXT NOT NULL
 );
 """
 
@@ -139,3 +142,22 @@ class Store:
             "INSERT INTO audit_events (project_id, event_json) VALUES (?, ?)",
             (event.project_id, event.to_json()),
         )
+        
+    def put_artifact(self, digest: str, text: str) -> None:
+        """Store artifact text under its digest. Idempotent and content-addressed."""
+        if sha256_text(text) != digest:
+            raise ValueError("artifact text does not match its digest")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO artifacts (sha256, text) VALUES (?, ?)",
+            (digest, text),
+        )
+
+    def get_artifact(self, digest: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT text FROM artifacts WHERE sha256=?", (digest,)
+        ).fetchone()
+        if row is None:
+            return None
+        if sha256_text(row[0]) != digest:
+            raise ValueError(f"stored artifact {digest} is corrupted")
+        return row[0]
