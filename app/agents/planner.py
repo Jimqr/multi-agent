@@ -59,6 +59,13 @@ class PlannerArtifact(_ArtifactModel):
             seen.add(task.id)
         return self
 
+def has_plannable_requirements(requirements: RequirementsArtifact) -> bool:
+    """Return True if there is at least one FR or NFR to turn into a task."""
+    return bool(
+        requirements.functional_requirements
+        or requirements.non_functional_requirements
+    )
+
 
 def verify_coverage(plan: PlannerArtifact, requirements: RequirementsArtifact) -> list[str]:
     """Strict coverage: no unknown references, and every approved requirement covered."""

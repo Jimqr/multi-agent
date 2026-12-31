@@ -7,7 +7,12 @@ from app.agents.requirements import RequirementsArtifact, RequirementsAnalyst
 from app.backends.schemas import canonical_json
 from app.control.audit import sha256_text
 from app.control.orchestrator import Orchestrator
-from app.control.planning import PlanningFailedError, plan_requirements
+from app.control.planning import (
+    ClarificationNeededError,
+    PlanningFailedError,
+    plan_requirements,
+    plan_tasks,
+)
 from app.control.state import IllegalTransitionError, Stage
 from app.control.store import Store
 from app.providers.base import AuthError, RateLimitError
@@ -154,4 +159,33 @@ def test_planning_requires_planning_stage(tmp_path):
     with pytest.raises(IllegalTransitionError):
         asyncio.run(plan_requirements(orch, agent, "other", REQUEST))
     store.close()
-    
+
+def test_plan_tasks_rejects_constraint_only_requirements(env):
+    orch, store, root = env
+    reqs = RequirementsArtifact.model_validate({
+        "summary": "Only constraints so far",
+        "functional_requirements": [],
+        "non_functional_requirements": [],
+        "constraints": [
+            {
+                "statement": "Must be Python 3.12+",
+                "source_excerpt": "Must be Python 3.12+",
+            }
+        ],
+        "assumptions": [],
+        "ambiguities": [],
+        "acceptance_criteria": [],
+    })
+    orch.create_project("p1")
+    orch.advance("p1", Stage.PLANNING)
+    orch.submit("p1", Stage.AWAITING_SCOPE_APPROVAL, canonical_json(reqs))
+    gate_path = root / "p1" / "scope.json"
+    gate_data = json.loads(gate_path.read_text(encoding="utf-8"))
+    gate_data.update(decision="approved", reviewer="human", comment="ok")
+    gate_path.write_text(json.dumps(gate_data), encoding="utf-8")
+
+
+    with pytest.raises(ClarificationNeededError):
+        asyncio.run(plan_tasks(orch, None, "p1"))
+
+    assert orch.load("p1").stage is Stage.AWAITING_SCOPE_APPROVAL

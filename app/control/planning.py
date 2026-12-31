@@ -9,6 +9,7 @@ from app.backends.schemas import canonical_json
 from app.control.orchestrator import Orchestrator
 from app.control.state import IllegalTransitionError, Stage
 from app.providers.base import AuthError, ModelUnavailableError, ProviderError
+from app.agents.planner import PlannerArtifact, has_plannable_requirements
 
 
 MAX_ATTEMPTS = 3
@@ -16,14 +17,17 @@ BASE_BACKOFF_SECONDS = 1.0
 MAX_BACKOFF_SECONDS = 30.0
 PERMANENT_ERRORS = (AuthError, ModelUnavailableError)
 
-
-
 class StageFailedError(Exception):
     """Attempts ran out without a validated artifact."""
 
 
 class PlanningFailedError(Exception):
     pass
+
+
+class ClarificationNeededError(PlanningFailedError):
+    """Approved requirements contain no FR or NFR items to plan."""
+
 
 
 async def run_stage(
@@ -115,6 +119,14 @@ async def plan_tasks(
     if state.stage is not Stage.AWAITING_SCOPE_APPROVAL:
         raise IllegalTransitionError("tasks are planned after scope approval")
     approved = orch.approved_text(project_id, "scope")
+    requirements = RequirementsArtifact.model_validate_json(approved)
+    if not has_plannable_requirements(requirements):
+        detail = (
+            f"approved requirements contain no functional or non-functional items "
+            f"to plan ({len(requirements.ambiguities)} ambiguities, "
+            f"{len(requirements.constraints)} constraints)"
+        )
+        raise ClarificationNeededError(detail)
     try:
         plan = await run_stage(
             orch, agent, project_id, Stage.AWAITING_SCOPE_APPROVAL, approved, max_attempts
