@@ -26,7 +26,8 @@ class EdgeCaseTrace(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_id: str
-    case: str = Field(description="Concrete input, e.g. blank line [''] or empty CSV.")
+    case: str = Field(description="Concrete input, e.g. a blank line or empty CSV.")
+
     trace: str = Field(
         description="Line-by-line execution trace through the actual code."
     )
@@ -99,8 +100,8 @@ class CodeReviewer(BaseAgent[ReviewDraft]):
         "Rules:\n"
         "1. First populate edge_case_traces. For each task, trace the actual code "
         "line by line for concrete edge cases implied by the task (such as empty input, "
-        "header-only input, whitespace/blank lines like '' or [''], or missing files). "
-        "Check Python truthiness carefully (for example, `bool([''])` is True, not False).\n"
+        "header-only input, blank lines, or missing files). "
+        "Base your trace strictly on what the code and Python's standard library actually do.\n"
         "2. Check whether each test asserts the behavior the task requires. A test that "
         "would still pass with a wrong implementation is a major finding.\n"
         "3. Next populate findings. Any edge_case_trace where matches_requirement is false "
