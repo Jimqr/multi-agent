@@ -15,6 +15,7 @@ from app.control.state import (
 )
 from app.control.store import Store
 
+MAX_REVIEW_ROUNDS = 3
 
 ACTOR = "orchestrator"
 HUMAN = "human"
@@ -62,13 +63,93 @@ class Orchestrator:
             raise ValueError(f"unknown project {project_id!r}")
         return state
 
-    def advance(self, project_id: str, target: Stage) -> ProjectState:
+    def advance(
+        self, project_id: str, target: Stage, *, evidence: dict | None = None
+    ) -> ProjectState:
         """Move to a non-approval stage that isn't a rejection."""
         if target in STAGE_GATE or target is Stage.REJECTED:
-            raise ValueError(
-                f"{target.value} needs submit() or reject(), not advance()"
+            raise ValueError(f"{target.value} needs submit() or reject(), not advance()")
+        return self._move(project_id, target, artifact=None, evidence=evidence)
+    
+    
+    def _move(
+        self,
+        project_id: str,
+        target: Stage,
+        artifact: tuple[str, str] | None,
+        evidence: dict | None = None,
+    ) -> ProjectState:
+        current = self.load(project_id)
+        if target not in ALLOWED_TRANSITIONS[current.stage]:
+            raise IllegalTransitionError(
+                f"{current.stage.value} -> {target.value} is not allowed"
             )
-        return self._move(project_id, target, artifact=None)
+    
+        payload: dict = {"from": current.stage.value, "to": target.value}
+        gate = STAGE_GATE.get(current.stage)
+        if gate is not None:
+            try:
+                record = self._check_gate(current, gate)
+            except GateRejected as e:
+                self._record_gate_rejection(current, gate, e.record)
+                raise
+            payload.update(gate=gate, decision=record.decision, reviewer=record.reviewer)
+    
+        working = copy.deepcopy(current)
+        working.transition(target)
+        if artifact is not None:
+            name, digest = artifact
+            working.artifact_hashes[name] = digest
+            payload.update(artifact=name, artifact_hash=digest)
+        if evidence is not None:
+            payload["evidence"] = dict(evidence)
+    
+        self._store.commit(
+            current.stage,
+            working,
+            AuditEvent(project_id, "stage_changed", ACTOR, payload),
+        )
+        return working
+
+    def stash_artifact(self, text: str) -> str:
+        """Store content by digest so it can be retrieved later. Returns the digest."""
+        digest = sha256_text(text)
+        self._store.put_artifact(digest, text)
+        return digest
+    
+    
+    def apply_review(
+        self,
+        project_id: str,
+        verdict: str,
+        *,
+        changes_sha256: str,
+        review_sha256: str,
+    ) -> ProjectState:
+        """Route a review verdict. Only the orchestrator chooses the route.
+    
+        approve moves to testing. request_changes returns to implementation, or
+        fails once the review budget is spent.
+        """
+        current = self.load(project_id)
+        if current.stage is not Stage.REVIEWING:
+            raise IllegalTransitionError("reviews are applied in the reviewing stage")
+        evidence = {
+            "review_verdict": verdict,
+            "changes_sha256": changes_sha256,
+            "review_sha256": review_sha256,
+        }
+        if verdict == "approve":
+            target = Stage.TESTING
+        elif verdict == "request_changes":
+            target = (
+                Stage.FAILED
+                if current.attempts + 1 >= MAX_REVIEW_ROUNDS
+                else Stage.IMPLEMENTING
+            )
+        else:
+            raise ValueError(f"unknown verdict {verdict!r}")
+        return self._move(project_id, target, artifact=None, evidence=evidence)
 
     def submit(
         self, project_id: str, target: Stage, artifact_text: str
@@ -237,42 +318,6 @@ class Orchestrator:
         return gates.ensure_pending(self._approvals, project_id, gate, digest)
 
     # Internal
-
-    def _move(
-        self,
-        project_id: str,
-        target: Stage,
-        artifact: tuple[str, str] | None,
-    ) -> ProjectState:
-        current = self.load(project_id)
-        if target not in ALLOWED_TRANSITIONS[current.stage]:
-            raise IllegalTransitionError(
-                f"{current.stage.value} -> {target.value} is not allowed"
-            )
-
-        payload: dict = {"from": current.stage.value, "to": target.value}
-        gate = STAGE_GATE.get(current.stage)
-        if gate is not None:
-            try:
-                record = self._check_gate(current, gate)
-            except GateRejected as e:
-                self._record_gate_rejection(current, gate, e.record)
-                raise
-            payload.update(gate=gate, decision=record.decision, reviewer=record.reviewer)
-
-        working = copy.deepcopy(current)
-        working.transition(target)
-        if artifact is not None:
-            name, digest = artifact
-            working.artifact_hashes[name] = digest
-            payload.update(artifact=name, artifact_hash=digest)
-
-        self._store.commit(
-            current.stage,
-            working,
-            AuditEvent(project_id, "stage_changed", ACTOR, payload),
-        )
-        return working
 
     def _check_gate(self, state: ProjectState, gate: str) -> GateRecord:
         name = GATE_ARTIFACT[gate]
