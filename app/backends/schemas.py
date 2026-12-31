@@ -53,10 +53,28 @@ class ChangeSet(_Strict):
         return self
 
 
+Severity = Literal["blocker", "major", "minor"]
+
+
+class Finding(_Strict):
+    severity: Severity
+    path: str | None = None
+    message: str = Field(min_length=1, max_length=500)
+
+
 class ReviewResult(_Strict):
     verdict: Literal["approve", "request_changes"]
-    notes: list[str] = Field(default_factory=list, max_length=20)
+    summary: str = Field(min_length=1, max_length=500)
+    findings: list[Finding] = Field(default_factory=list, max_length=50)
 
+    @model_validator(mode="after")
+    def _verdict_matches_findings(self) -> "ReviewResult":
+        blocking = [f for f in self.findings if f.severity in ("blocker", "major")]
+        if self.verdict == "approve" and blocking:
+            raise ValueError("approve cannot carry blocker or major findings")
+        if self.verdict == "request_changes" and not blocking:
+            raise ValueError("request_changes needs at least one blocker or major finding")
+        return self
 
 class CheckResult(_Strict):
     status: Literal["passed", "failed", "timeout"]

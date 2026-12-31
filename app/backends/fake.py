@@ -149,6 +149,7 @@ class FakeBackend:
         if missing:
             return ReviewResult(
                 verdict="request_changes",
-                notes=["missing files: " + ", ".join(missing)],
+                summary="Required files are missing",
+                findings=[Finding(severity="blocker", message="missing: " + ", ".join(missing))],
             )
-        return ReviewResult(verdict="approve", notes=["all required files present"])
+        return ReviewResult(verdict="approve", summary="All required files are present")
