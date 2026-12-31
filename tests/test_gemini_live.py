@@ -11,8 +11,8 @@ import pytest
 
 pytestmark = pytest.mark.live
 load_dotenv()
-MODEL = os.environ.get["GEMINI_MODEL"]
-provider = GeminiProvider(os.environ["GEMINI_API_KEY"])
+MODEL = os.environ.get("GEMINI_MODEL")
+provider = GeminiProvider(os.environ.get("GEMINI_API_KEY"))
 
 
 async def normal():

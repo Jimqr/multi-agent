@@ -10,8 +10,8 @@ import pytest
 
 pytestmark = pytest.mark.live
 load_dotenv()
-MODEL = os.environ.get["OPENROUTER_MODEL"]
-provider = OpenRouterProvider(os.environ["OPENROUTER_API_KEY"])
+MODEL = os.environ.get("OPENROUTER_MODEL")
+provider = OpenRouterProvider(os.environ.get("OPENROUTER_API_KEY"))
 
 
 async def main():
