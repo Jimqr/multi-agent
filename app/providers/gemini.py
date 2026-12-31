@@ -16,7 +16,6 @@ from app.providers.base import (
 
 BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
-
 def _token_count(value: object) -> int | None:
     """Return the value only if it is a non-negative integer."""
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
@@ -85,7 +84,7 @@ def _inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
             for key, value in node.items()
             if key != "$defs"
         }
-
+        
     return resolve(schema)
 
 class GeminiProvider(BaseProvider):
@@ -120,9 +119,9 @@ class GeminiProvider(BaseProvider):
         generation_config: dict = {"maxOutputTokens": max_tokens}
         if response_schema is not None:
             generation_config["responseMimeType"] = "application/json"
-            generation_config["responseSchema"] = _inline_schema_refs(
-        response_schema
-    )
+            generation_config["responseSchema"] = _strip_unsupported(
+                _inline_schema_refs(response_schema)
+            )
     
         body: dict = {
             "contents": contents,
@@ -234,3 +233,27 @@ class GeminiProvider(BaseProvider):
             finish_reason=finish_reason if isinstance(finish_reason, str) else None,
             request_id=response_id,
         )
+        
+_GEMINI_UNSUPPORTED_KEYS = frozenset({
+    "additionalProperties",
+    "title",
+    "default",
+    "$schema",
+})
+
+
+def _strip_unsupported(node):
+    """Remove JSON Schema keywords that Gemini's response_schema rejects.
+
+    Python-side validation still enforces these constraints, because the
+    artifact is re-validated by Pydantic after the response returns.
+    """
+    if isinstance(node, dict):
+        return {
+            k: _strip_unsupported(v)
+            for k, v in node.items()
+            if k not in _GEMINI_UNSUPPORTED_KEYS
+        }
+    if isinstance(node, list):
+        return [_strip_unsupported(v) for v in node]
+    return node

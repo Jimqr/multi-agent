@@ -15,8 +15,27 @@ from app.providers.base import (
 )
 from app.providers.gemini import GeminiProvider
 from app.providers.gemini import _inline_schema_refs
+from app.providers.gemini import _strip_unsupported
 
 MSG = [Message(role="user", content="hi")]
+
+
+def test_strip_unsupported_removes_additional_properties_recursively():
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {"type": "object", "additionalProperties": False,
+                          "title": "Finding", "properties": {}},
+            }
+        },
+    }
+    cleaned = _strip_unsupported(schema)
+    assert "additionalProperties" not in cleaned
+    assert "additionalProperties" not in cleaned["properties"]["findings"]["items"]
+    assert "title" not in cleaned["properties"]["findings"]["items"]
 
 def test_schema_refs_are_inlined():
     schema = {
