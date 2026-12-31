@@ -58,15 +58,6 @@ class ReviewResult(_Strict):
     notes: list[str] = Field(default_factory=list, max_length=20)
 
 
-class RequirementsDoc(_Strict):
-    requirements: list[str] = Field(min_length=1)
-    acceptance_criteria: list[str] = Field(min_length=1)
-
-
-class PlanDoc(_Strict):
-    tasks: list[str] = Field(min_length=1)
-
-
 class CheckResult(_Strict):
     status: Literal["passed", "failed", "timeout"]
     exit_code: int | None

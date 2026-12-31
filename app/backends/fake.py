@@ -3,8 +3,6 @@ from __future__ import annotations
 from app.backends.schemas import (
     ChangeSet,
     FileOperation,
-    PlanDoc,
-    RequirementsDoc,
     ReviewResult,
 )
 
@@ -115,28 +113,6 @@ class FakeBackend:
     Returns the same contract objects a real agent must return. It makes no
     network calls and reads no keys.
     """
-
-    def requirements(self) -> RequirementsDoc:
-        return RequirementsDoc(
-            requirements=[
-                "Accept a CSV file path on the command line",
-                "Report column names",
-                "Report the number of data rows",
-                "Fail clearly on missing or empty input",
-            ],
-            acceptance_criteria=[
-                "A three-row CSV reports row_count 3",
-                "A missing file exits with status 1",
-            ],
-        )
-
-    def plan(self) -> PlanDoc:
-        return PlanDoc(
-            tasks=[
-                "Implement inspect_csv and main",
-                "Write tests for counts, blank lines, and errors",
-            ]
-        )
 
     def implement(self, attempt: int = 0) -> ChangeSet:
         main = MAIN_SOURCE_BUGGY if attempt == 0 else MAIN_SOURCE
