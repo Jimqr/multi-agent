@@ -22,12 +22,16 @@ from test_planner import PLAN, approve, make_planner, scope_approved
 PROJECT = "csv-inspector"
 CHANGES = FakeBackend().implement(1)
 
-TRACE = [{
-    "task_id": "T-1",
-    "case": "blank line ['']",
-    "trace": "traced",
-    "matches_requirement": True,
-}]
+TRACE = [
+    {
+        "task_id": task["id"],
+        "case": f"edge case for {task['id']}",
+        "trace": "traced",
+        "matches_requirement": True,
+    }
+    for task in PLAN["tasks"]
+]
+
 
 APPROVE = {
     "verdict": "approve",
