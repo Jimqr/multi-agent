@@ -10,7 +10,7 @@ import pytest
 
 pytestmark = pytest.mark.live
 load_dotenv()
-MODEL = os.environ["GROQ_MODEL"]
+MODEL = os.environ.get["GROQ_MODEL"]
 provider = GroqProvider(os.environ["GROQ_API_KEY"])
 
 
