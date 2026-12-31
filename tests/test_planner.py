@@ -23,20 +23,107 @@ PROJECT = "csv-inspector"
 PLAN = {
     "summary": "Two tasks cover the three requirements",
     "tasks": [
-        {"id": "T-1", "title": "Accept CSV path",
-         "description": "Read the path argument and open the file",
-         "requirement_ids": ["FR-1"], "depends_on": []},
-        {"id": "T-2", "title": "Report columns and row count",
-         "description": "Read the header and count data rows",
-         "requirement_ids": ["FR-2", "FR-3"], "depends_on": ["T-1"]},
+        {
+            "id": "T-1",
+            "title": "Accept CSV path",
+            "description": "Read the path argument and open the file",
+            "requirement_ids": ["FR-1"],
+            "depends_on": [],
+            "files_to_create": [
+                "pytest.ini",
+                "src/csv_inspector/__init__.py",
+                "src/csv_inspector/main.py",
+            ],
+            "files_to_update": [],
+        },
+        {
+            "id": "T-2",
+            "title": "Report columns and row count",
+            "description": "Read the header and count data rows",
+            "requirement_ids": ["FR-2", "FR-3"],
+            "depends_on": ["T-1"],
+            "files_to_create": [
+                "tests/test_main.py",
+            ],
+            "files_to_update": [
+                "src/csv_inspector/main.py",
+            ],
+        },
     ],
     "ambiguities": [],
 }
 
 
 def task(tid, reqs, deps=()):
-    return {"id": tid, "title": "t", "description": "d",
-            "requirement_ids": list(reqs), "depends_on": list(deps)}
+    return {
+        "id": tid,
+        "title": "t",
+        "description": "d",
+        "requirement_ids": list(reqs),
+        "depends_on": list(deps),
+        "files_to_create": ["src/main.py"],
+        "files_to_update": [],
+    }
+    
+def test_duplicate_create_paths_are_rejected():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_create": ["src/main.py", "src/main.py"],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)
+
+
+def test_create_and_update_same_path_are_rejected():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_create": ["src/main.py"],
+                "files_to_update": ["src/main.py"],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)
+
+
+def test_unsafe_file_path_is_rejected():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_create": ["../outside.py"],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)
+
+
+def test_task_requires_at_least_one_create_path():
+    bad = {
+        "summary": "x",
+        "tasks": [
+            {
+                **task("T-1", ["FR-1"]),
+                "files_to_create": [],
+            }
+        ],
+    }
+
+    with pytest.raises(ValidationError):
+        PlannerArtifact.model_validate(bad)
 
 
 def variant(**changes):

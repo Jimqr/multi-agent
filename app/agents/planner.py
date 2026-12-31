@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.agents.base import BaseAgent
 from app.agents.requirements import Ambiguity, RequirementsArtifact
 from app.agents.schemas import AgentInput, AgentOutput
+from app.backends.schemas import check_relative_path
 
 TASK_ID = re.compile(r"T-[1-9]\d*")
 REQUIREMENT_ID = re.compile(r"(?:FR|NFR)-[1-9]\d*")
@@ -23,19 +24,48 @@ class Task(_ArtifactModel):
     requirement_ids: list[str] = Field(min_length=1)
     depends_on: list[str] = Field(default_factory=list)
 
+    files_to_create: list[str] = Field(default_factory=list)
+    files_to_update: list[str] = Field(default_factory=list)
+
+    @field_validator("files_to_create", "files_to_update")
+    @classmethod
+    def _validate_paths(cls, paths: list[str]) -> list[str]:
+        normalized = [check_relative_path(path) for path in paths]
+
+        if len(normalized) != len(set(normalized)):
+            raise ValueError("file paths must not contain duplicates")
+
+        return normalized
+
     @model_validator(mode="after")
     def _check_task(self) -> "Task":
         if not TASK_ID.fullmatch(self.id):
             raise ValueError(f"task id must look like T-1, got {self.id!r}")
+
         for rid in self.requirement_ids:
             if not REQUIREMENT_ID.fullmatch(rid):
-                raise ValueError(f"requirement id must look like FR-1 or NFR-1, got {rid!r}")
+                raise ValueError(
+                    f"requirement id must look like FR-1 or NFR-1, got {rid!r}"
+                )
+        if not self.files_to_create and not self.files_to_update:
+            raise ValueError("Task must specify at least one file path")
+
         if len(set(self.requirement_ids)) != len(self.requirement_ids):
             raise ValueError(f"{self.id} lists a requirement more than once")
+
         if len(set(self.depends_on)) != len(self.depends_on):
             raise ValueError(f"{self.id} lists a dependency more than once")
+
         if self.id in self.depends_on:
             raise ValueError(f"{self.id} cannot depend on itself")
+
+        overlap = set(self.files_to_create) & set(self.files_to_update)
+        if overlap:
+            raise ValueError(
+                f"{self.id} cannot create and update the same path: "
+                + ", ".join(sorted(overlap))
+            )
+
         return self
 
 
@@ -103,7 +133,13 @@ class TechnicalPlanner(BaseAgent[PlannerArtifact]):
         "before it.\n"
         "5. If something needed for a task is missing from the requirements, report it "
         "under ambiguities as a question. Do not guess.\n"
-        "6. Return only the JSON artifact."
+        "6. Every task must specify files_to_create and files_to_update.\n"
+        "7. files_to_create must contain paths for new files only.\n"
+        "8. files_to_update must contain paths for existing files only.\n"
+        "9. Never use absolute paths, parent-directory traversal, or paths "
+        "outside the project.\n"
+        "10. Do not assign the same path to both lists.\n"
+        "11. Return only the JSON artifact.\n"
     )
 
     async def run(self, agent_input: AgentInput) -> AgentOutput[PlannerArtifact]:

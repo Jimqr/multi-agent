@@ -25,6 +25,10 @@ PLAN = PlannerArtifact.model_validate({
             "description": "Read the file",
             "requirement_ids": ["FR-1"],
             "depends_on": [],
+            "files_to_create": [
+                "src/csv_inspector/main.py"
+            ],
+            "files_to_update": [],
         },
         {
             "id": "T-2",
@@ -32,6 +36,10 @@ PLAN = PlannerArtifact.model_validate({
             "description": "Count data rows, not blank lines",
             "requirement_ids": ["FR-3"],
             "depends_on": ["T-1"],
+            "files_to_create": [],
+            "files_to_update": [
+                "src/csv_inspector/main.py"
+            ],
         },
     ],
 })

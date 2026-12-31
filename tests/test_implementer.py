@@ -23,6 +23,8 @@ def make_task():
         description="Create a function that returns a greeting.",
         requirement_ids=["FR-1"],
         depends_on=[],
+        files_to_create=["app/greetings.py"],
+        files_to_update=["app/main.py"],
     )
 
 
@@ -174,6 +176,8 @@ def make_valid_request_json():
                 "description": "Create a function that returns a greeting.",
                 "requirement_ids": ["FR-1"],
                 "depends_on": [],
+                "files_to_create": ["app/greetings.py"],
+                "files_to_update": ["app/main.py"],
             },
             "project_files": [
                 {
@@ -187,7 +191,6 @@ def make_valid_request_json():
             ],
         }
     )
-
 
 def make_implementer(provider):
     return Implementer(
