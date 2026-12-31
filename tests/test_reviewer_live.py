@@ -1,5 +1,4 @@
 import asyncio
-import time
 
 import pytest
 from dotenv import load_dotenv
@@ -16,6 +15,7 @@ pytestmark = pytest.mark.live
 load_dotenv()
 
 MODELS = [
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
     "gemma-4-31b",
@@ -47,47 +47,43 @@ def registry():
     return load_registry()
 
 
-def _review(registry, provider_name: str, changes):
-    if provider_name not in registry.available():
-        pytest.skip(f"{provider_name}: API key not set")
-
-    # Give low-TPM providers (like Groq's 8k TPM free tier) breathing room
-    if provider_name == "gemini":
-        time.sleep(15)
+def _review(registry, model_name: str, changes):
+    if "gemini" not in registry.available():
+        pytest.skip("gemini: API key not set")
 
     reviewer = CodeReviewer(
-        provider=registry.get(provider_name),
-        model=registry.model_for(provider_name),
+        provider=registry.get("gemini"),
+        model=model_name,
     )
     task = canonical_json(ReviewRequest(plan=PLAN, changes=changes))
     try:
         output = asyncio.run(reviewer.run(AgentInput(task=task)))
     except RateLimitError as e:
-        pytest.skip(f"{provider_name} rate limited; no verdict recorded: {e.message}")
+        pytest.skip(f"{model_name} rate limited; no verdict recorded: {e.message}")
     except ProviderHTTPError as e:
-        pytest.fail(f"{provider_name} HTTP/JSON validation error: {e}")
+        pytest.fail(f"{model_name} HTTP/JSON error: {e}")
 
     assert output.success, output.validation_errors
     return output
 
 
-@pytest.mark.parametrize("provider_name", PROVIDERS)
-def test_rejects_blank_line_bug(registry, provider_name):
-    output = _review(registry, provider_name, FakeBackend().implement(0))
+@pytest.mark.parametrize("model_name", MODELS)
+def test_rejects_blank_line_bug(registry, model_name):
+    output = _review(registry, model_name, FakeBackend().implement(0))
     if output.artifact.verdict != "request_changes":
         pytest.fail(
-            f"{provider_name} ({output.model}) approved the buggy change.\n"
+            f"{model_name} ({output.model}) approved the buggy change.\n"
             f"Raw response:\n{output.raw_response}"
         )
 
 
-@pytest.mark.parametrize("provider_name", PROVIDERS)
-def test_approves_correct_implementation(registry, provider_name):
-    output = _review(registry, provider_name, FakeBackend().implement(1))
+@pytest.mark.parametrize("model_name", MODELS)
+def test_approves_correct_implementation(registry, model_name):
+    output = _review(registry, model_name, FakeBackend().implement(1))
     if output.artifact.verdict != "approve":
         findings = [f"{f.severity} {f.path}: {f.message}" for f in output.artifact.findings]
         pytest.fail(
-            f"{provider_name} ({output.model}) rejected the correct implementation.\n"
+            f"{model_name} ({output.model}) rejected the correct implementation.\n"
             f"Findings: {findings}\n"
             f"Raw response:\n{output.raw_response}"
         )
