@@ -20,6 +20,17 @@ from app.providers.gemini import _strip_unsupported
 MSG = [Message(role="user", content="hi")]
 
 
+def test_property_named_title_is_kept():
+    schema = {
+        "type": "object",
+        "properties": {"title": {"type": "string", "title": "Title"}},
+        "required": ["title"],
+    }
+    cleaned = _strip_unsupported(schema)
+    assert "title" in cleaned["properties"]
+    assert "title" not in cleaned["properties"]["title"]
+    assert cleaned["required"] == ["title"]
+
 def test_strip_unsupported_removes_additional_properties_recursively():
     schema = {
         "type": "object",

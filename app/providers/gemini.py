@@ -245,15 +245,21 @@ _GEMINI_UNSUPPORTED_KEYS = frozenset({
 def _strip_unsupported(node):
     """Remove JSON Schema keywords that Gemini's response_schema rejects.
 
-    Python-side validation still enforces these constraints, because the
-    artifact is re-validated by Pydantic after the response returns.
+    Keys inside a "properties" map are field names, not keywords, so they
+    are kept even when they match a keyword (for example a field named "title").
     """
     if isinstance(node, dict):
-        return {
-            k: _strip_unsupported(v)
-            for k, v in node.items()
-            if k not in _GEMINI_UNSUPPORTED_KEYS
-        }
+        cleaned = {}
+        for key, value in node.items():
+            if key == "properties" and isinstance(value, dict):
+                cleaned[key] = {
+                    name: _strip_unsupported(sub) for name, sub in value.items()
+                }
+            elif key in _GEMINI_UNSUPPORTED_KEYS:
+                continue
+            else:
+                cleaned[key] = _strip_unsupported(value)
+        return cleaned
     if isinstance(node, list):
         return [_strip_unsupported(v) for v in node]
     return node
