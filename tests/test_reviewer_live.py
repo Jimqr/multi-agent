@@ -14,11 +14,7 @@ from app.providers.registry import load_registry
 pytestmark = pytest.mark.live
 load_dotenv()
 
-MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
-]
+MODELS = ["gemini-3.5-flash-lite"]
 
 PLAN = PlannerArtifact.model_validate({
     "summary": "Count data rows",

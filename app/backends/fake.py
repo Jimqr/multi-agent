@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-from app.backends.schemas import (
-    ChangeSet,
-    FileOperation,
-    ReviewResult,
-)
+from app.backends.schemas import ChangeSet, FileOperation, Finding, ReviewResult
 
 
 PYTEST_INI = "[pytest]\npythonpath = src\ntestpaths = tests\n"

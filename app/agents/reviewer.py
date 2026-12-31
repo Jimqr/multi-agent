@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents.base import BaseAgent
 from app.agents.planner import PlannerArtifact
@@ -47,12 +47,29 @@ class ReviewDraft(BaseModel):
     summary: str
     verdict: Literal["approve", "request_changes"]
 
+    @model_validator(mode="after")
+    def _check_trace_verdict_consistency(self) -> ReviewDraft:
+        failed_traces = [t for t in self.edge_case_traces if not t.matches_requirement]
+        if failed_traces:
+            severe = [f for f in self.findings if f.severity in ("blocker", "major")]
+            if not severe:
+                ids = ", ".join(t.task_id for t in failed_traces)
+                raise ValueError(
+                    f"edge_case_traces failed for [{ids}] but no blocker or major finding was reported"
+                )
+            if self.verdict == "approve":
+                raise ValueError(
+                    "verdict cannot be 'approve' when an edge_case_trace has matches_requirement=False"
+                )
+        return self
+
     def to_result(self) -> ReviewResult:
         return ReviewResult(
             verdict=self.verdict,
             summary=self.summary,
             findings=self.findings,
         )
+
 
 
 def render_for_review(request: ReviewRequest) -> str:
@@ -88,6 +105,20 @@ def verify_findings(review: ReviewResult, changes: ChangeSet) -> list[str]:
         if f.path is not None and f.path not in changed
     ]
 
+def verify_traces(draft: ReviewDraft, plan: PlannerArtifact) -> list[str]:
+    """Every task must have a trace, and every trace must reference a valid task ID."""
+    planned = {t.id for t in plan.tasks}
+    traced = {t.task_id for t in draft.edge_case_traces}
+    errors = [
+        f"edge_case_trace references unknown task_id: {tid}"
+        for tid in sorted(traced - planned)
+    ]
+    errors += [
+        f"missing edge_case_trace for task_id: {tid}"
+        for tid in sorted(planned - traced)
+    ]
+    return errors
+
 
 class CodeReviewer(BaseAgent[ReviewDraft]):
     name = "code_reviewer"
@@ -122,7 +153,9 @@ class CodeReviewer(BaseAgent[ReviewDraft]):
             return output  # type: ignore[return-value]
 
         result = output.artifact.to_result()
-        errors = verify_findings(result, request.changes)
+        errors = verify_traces(output.artifact, request.plan) + verify_findings(
+            result, request.changes
+        )
         if errors:
             return output.model_copy(
                 update={"success": False, "artifact": None, "validation_errors": errors}
