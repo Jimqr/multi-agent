@@ -12,8 +12,10 @@ from app.providers.base import AuthError, ModelUnavailableError, ProviderError
 
 
 MAX_ATTEMPTS = 3
+BASE_BACKOFF_SECONDS = 1.0
 MAX_BACKOFF_SECONDS = 30.0
 PERMANENT_ERRORS = (AuthError, ModelUnavailableError)
+
 
 
 class StageFailedError(Exception):
@@ -40,6 +42,10 @@ async def run_stage(
     caller decides the failure transition.
     """
     reason = "no attempts made"
+    
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+    reason = "no attempts made"
     for attempt in range(1, max_attempts + 1):
         try:
             output = await agent.run(AgentInput(task=task))
@@ -50,7 +56,7 @@ async def run_stage(
             orch.record_agent_attempt(project_id, stage, attempt, agent.name, error=e)
             reason = str(e)
             if attempt < max_attempts:
-                await _backoff(e)
+                await _backoff(e, attempt)
             continue
 
         orch.record_agent_attempt(project_id, stage, attempt, agent.name, output=output)
@@ -63,9 +69,13 @@ async def run_stage(
     )
 
 
-async def _backoff(error: ProviderError) -> None:
-    if error.retry_after:
-        await asyncio.sleep(min(error.retry_after, MAX_BACKOFF_SECONDS))
+async def _backoff(error: ProviderError, attempt: int = 1) -> None:
+    if error.retry_after is not None:
+        delay = max(0.0, min(error.retry_after, MAX_BACKOFF_SECONDS))
+    else:
+        delay = min(BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)), MAX_BACKOFF_SECONDS)
+    if delay > 0:
+        await asyncio.sleep(delay)
 
 
 async def plan_requirements(
