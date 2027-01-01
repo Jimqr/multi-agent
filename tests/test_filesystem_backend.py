@@ -387,7 +387,7 @@ def test_apply_transaction_rolls_back_on_body_exception(tmp_path):
 
     assert (project / "main.py").read_text() == "original"
     assert not (project / "new.py").exists()
-    
+
 def test_apply_transaction_rolls_back_binary_file(tmp_path):
     import hashlib
 
@@ -414,3 +414,121 @@ def test_apply_transaction_rolls_back_binary_file(tmp_path):
             raise RuntimeError("simulated failure")
 
     assert (project / "image.bin").read_bytes() == original
+
+def test_restore_journal_restores_binary_content_and_permissions(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    target = project / "image.bin"
+    target.write_bytes(b"replacement")
+    target.chmod(0o600)
+
+    original = b"\x89PNG\r\n\x1a\n\x00\xff\xfe"
+
+    FileSystemBackend.restore_journal(
+        project,
+        {
+            "image.bin": (original, 0o640),
+        },
+        [],
+    )
+
+    assert target.read_bytes() == original
+    assert target.stat().st_mode & 0o777 == 0o640
+
+
+def test_restore_journal_deletes_created_files(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    (project / "new.py").write_text("created by merge")
+
+    FileSystemBackend.restore_journal(
+        project,
+        {"new.py": None},
+        [],
+    )
+
+    assert not (project / "new.py").exists()
+
+
+def test_restore_journal_removes_created_nested_directories(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    nested = project / "src" / "generated"
+    nested.mkdir(parents=True)
+    (nested / "new.py").write_text("created")
+
+    FileSystemBackend.restore_journal(
+        project,
+        {"src/generated/new.py": None},
+        ["src", "src/generated"],
+    )
+
+    assert not nested.exists()
+    assert not (project / "src").exists()
+
+
+def test_restore_journal_is_idempotent(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    original = b"original binary data"
+    target = project / "data.bin"
+    target.write_bytes(b"replacement")
+
+    (project / "new.txt").write_text("created")
+
+    backups = {
+        "data.bin": (original, 0o640),
+        "new.txt": None,
+    }
+
+    for _ in range(2):
+        FileSystemBackend.restore_journal(
+            project,
+            backups,
+            [],
+        )
+
+    assert target.read_bytes() == original
+    assert not (project / "new.txt").exists()
+
+
+def test_restore_journal_rejects_symlink_target(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not modify")
+
+    (project / "target.txt").symlink_to(outside)
+
+    with pytest.raises(StagingError, match="symlink"):
+        FileSystemBackend.restore_journal(
+            project,
+            {"target.txt": (b"original", 0o644)},
+            [],
+        )
+
+    assert outside.read_text() == "do not modify"
+
+
+def test_restore_journal_rejects_symlink_parent(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    (project / "linked").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(StagingError, match="symlink"):
+        FileSystemBackend.restore_journal(
+            project,
+            {"linked/file.txt": (b"original", 0o644)},
+            [],
+        )
+
+    assert not (outside / "file.txt").exists()

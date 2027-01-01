@@ -9,7 +9,7 @@ import tempfile
 
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from app.backends.schemas import ChangeSet, check_relative_path
 
@@ -205,6 +205,11 @@ class FileSystemBackend:
         project_root: str | Path,
         changes: ChangeSet,
         baseline_snapshot: dict[str, str],
+        *,
+        prepare: Callable[
+            [Path, dict[str, tuple[bytes, int] | None], list[str]],
+            None,
+        ] | None = None,
     ) -> Iterator[None]:
         """Apply changes with baseline verification and exception rollback.
 
@@ -231,11 +236,18 @@ class FileSystemBackend:
 
         # Preflight every target and preserve original contents and modes.
         backups: dict[str, tuple[bytes, int] | None] = {}
+        created_dirs: set[str] = set()
 
         for operation in changes.changes:
             normalized = check_relative_path(operation.path)
             target = self._safe_target(root, normalized)
             expected = baseline_snapshot[normalized]
+
+            parent = target.parent
+
+            while parent != root and not parent.exists():
+                created_dirs.add(parent.relative_to(root).as_posix())
+                parent = parent.parent
 
             if target.is_symlink():
                 raise StagingError(f"target is a symlink: {normalized}")
@@ -285,6 +297,9 @@ class FileSystemBackend:
                 stat.S_IMODE(metadata.st_mode),
             )
 
+        if prepare is not None:
+            prepare(root, backups, sorted(created_dirs))
+
         applied: list[str] = []
         created_directories: list[Path] = []
 
@@ -301,8 +316,12 @@ class FileSystemBackend:
                     parent = parent.parent
 
                 for directory in reversed(missing_parents):
+                    
                     directory.mkdir()
                     created_directories.append(directory)
+                    self._fsync_directory(directory.parent)
+
+                applied.append(normalized)
 
                 self._atomic_write(
                     target,
@@ -310,20 +329,19 @@ class FileSystemBackend:
                     backups[normalized],
                 )
 
-                applied.append(normalized)
-
             yield
 
-        except BaseException:
+        except BaseException as original_error:
             rollback_errors = []
 
             for normalized in reversed(applied):
-                target = self._safe_target(root, normalized)
-                backup = backups[normalized]
-
                 try:
+                    target = self._safe_target(root, normalized)
+                    backup = backups[normalized]
+
                     if backup is None:
                         target.unlink(missing_ok=True)
+                        self._fsync_directory(target.parent)
                     else:
                         original, mode = backup
                         self._atomic_write(
@@ -332,26 +350,28 @@ class FileSystemBackend:
                             backup,
                             binary_content=original,
                         )
-                        os.chmod(target, mode)
 
-                except OSError as exc:
-                    rollback_errors.append(
-                        f"{normalized}: {exc}"
-                    )
+                except (OSError, StagingError) as exc:
+                    rollback_errors.append(f"{normalized}: {exc}")
 
             for directory in reversed(created_directories):
                 try:
                     directory.rmdir()
-                except OSError:
+                    self._fsync_directory(directory.parent)
+                except FileNotFoundError:
                     pass
+                except (OSError, StagingError) as exc:
+                    rollback_errors.append(
+                        f"directory {directory}: {exc}"
+                    )
 
             if rollback_errors:
                 raise StagingError(
                     "rollback incomplete: " + "; ".join(rollback_errors)
-                )
+                ) from original_error
 
             raise
-
+        
     @staticmethod
     def _safe_target(root: Path, relative_path: str) -> Path:
         """Resolve a relative target while rejecting unsafe parents."""
@@ -384,7 +404,8 @@ class FileSystemBackend:
         *,
         binary_content: bytes | None = None,
     ) -> None:
-        """Write a sibling temporary file and atomically replace the target."""
+        """Durably write a sibling temporary file and replace the target."""
+
 
         temporary_path = None
 
@@ -396,6 +417,8 @@ class FileSystemBackend:
             )
             temporary_path = Path(name)
 
+            mode = backup[1] if backup is not None else 0o644
+
             with os.fdopen(fd, "wb") as temporary:
                 data = (
                     binary_content
@@ -403,14 +426,12 @@ class FileSystemBackend:
                     else content.encode("utf-8")
                 )
                 temporary.write(data)
-
-            if backup is not None:
-                os.chmod(temporary_path, backup[1])
-            else:
-                # New files use a conventional readable source-file mode.
-                os.chmod(temporary_path, 0o644)
+                temporary.flush()
+                os.fchmod(temporary.fileno(), mode)
+                os.fsync(temporary.fileno())
 
             os.replace(temporary_path, target)
+            FileSystemBackend._fsync_directory(target.parent)
 
         except OSError as exc:
             raise StagingError(
@@ -419,7 +440,146 @@ class FileSystemBackend:
 
         finally:
             if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @classmethod
+    def restore_journal(
+        cls,
+        project_root: str | Path,
+        backups: dict[str, tuple[bytes, int] | None],
+        created_dirs: list[str],
+    ) -> None:
+        """Restore original files and remove directories from an interrupted merge."""
+
+        try:
+            root = Path(project_root).resolve(strict=True)
+        except OSError as exc:
+            raise StagingError(
+                f"cannot resolve recovery directory: {exc}"
+            ) from exc
+
+        if not root.is_dir():
+            raise StagingError("recovery root must be a directory")
+
+        # Validate all file paths before modifying anything.
+        targets: list[
+            tuple[str, Path, tuple[bytes, int] | None]
+        ] = []
+
+        for relative_path, backup in backups.items():
+            try:
+                normalized = check_relative_path(relative_path)
+                target = cls._safe_target(root, normalized)
+            except (ValueError, OSError, StagingError) as exc:
+                raise StagingError(
+                    f"unsafe recovery path {relative_path!r}: {exc}"
+                ) from exc
+
+            if target.is_symlink():
+                raise StagingError(
+                    f"recovery target is a symlink: {normalized}"
+                )
+
+            if target.exists() and not target.is_file():
+                raise StagingError(
+                    f"recovery target is not a regular file: {normalized}"
+                )
+
+            if backup is not None:
+                content, mode = backup
+                if not isinstance(content, bytes) or not isinstance(mode, int):
+                    raise StagingError(
+                        f"invalid backup data for {normalized}"
+                    )
+                    if not target.parent.is_dir():
+                        raise StagingError(
+            f"recovery parent directory is missing: {target.parent}"
+        )
+
+            targets.append((normalized, target, backup))
+
+        directories: list[tuple[str, Path]] = []
+
+        for relative_path in created_dirs:
+            try:
+                normalized = check_relative_path(relative_path)
+                directory = cls._safe_target(root, normalized)
+            except (ValueError, OSError, StagingError) as exc:
+                raise StagingError(
+                    f"unsafe recovery directory {relative_path!r}: {exc}"
+                ) from exc
+
+            if directory.is_symlink():
+                raise StagingError(
+                    f"recovery directory is a symlink: {normalized}"
+                )
+
+            if directory.exists() and not directory.is_dir():
+                raise StagingError(
+                    f"recovery directory is not a directory: {normalized}"
+                )
+
+            directories.append((normalized, directory))
+
+        # Restore files. Repeated restoration is safe.
+        for normalized, target, backup in targets:
+            if backup is None:
+                if target.exists():
+                    target.unlink()
+                    cls._fsync_directory(target.parent)
+                continue
+
+            content, mode = backup
+
+            if not target.parent.is_dir():
+                raise StagingError(
+                    f"recovery parent directory is missing: {target.parent}"
+                )
+
+            cls._atomic_write(
+                target,
+                "",
+                (content, mode),
+                binary_content=content,
+            )
+
+
+        # Remove only directories recorded as transaction-created.
+        for _, directory in sorted(
+            directories,
+            key=lambda item: len(PurePosixPath(item[0]).parts),
+            reverse=True,
+        ):
+            try:
+                directory.rmdir()
+                cls._fsync_directory(directory.parent)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+
+                if directory.exists() and any(directory.iterdir()):
+                    raise StagingError(
+                        f"recovery directory is not empty: {directory}"
+                    )
+
+                raise StagingError(
+                    f"cannot remove recovery directory {directory}: {exc}"
+                ) from exc
+
+    @staticmethod
+    def _fsync_directory(directory: Path) -> None:
+        """Persist directory entry changes."""
+        fd = os.open(
+            directory,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+        )
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _ignore_entries(
@@ -518,8 +678,6 @@ class FileSystemBackend:
                 f"unsupported operation: {operation}"
             )
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-
         resolved_parent = target.parent.resolve()
 
         try:
@@ -534,4 +692,5 @@ class FileSystemBackend:
                 f"target became a symlink: {normalized}"
             )
 
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")

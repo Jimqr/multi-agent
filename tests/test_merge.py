@@ -14,11 +14,15 @@ from app.backends.schemas import (
     canonical_json,
 )
 from app.control.gates import GateNotApproved, GateRejected
-from app.control.merge import MergeFailedError, merge_project
+
 from app.control.orchestrator import Orchestrator
 from app.control.state import Stage
 from app.control.store import Store
-
+from app.control.merge import (
+    MergeFailedError,
+    merge_project,
+    recover_pending_merges,
+)
 
 PROJECT = "merge-test"
 
@@ -173,7 +177,7 @@ def test_filesystem_rolls_back_if_state_transition_fails(
     def fail_advance(*args, **kwargs):
         raise RuntimeError("simulated state transition failure")
 
-    monkeypatch.setattr(orch, "advance", fail_advance)
+    monkeypatch.setattr(orch, "advance_merge", fail_advance)
 
     with pytest.raises(RuntimeError, match="simulated state transition failure"):
         merge_project(orch, PROJECT, project_root)
@@ -218,3 +222,167 @@ def test_concurrent_merges_allow_only_one_success(merge_env):
 
     assert store.load_state(PROJECT).stage is Stage.MERGED
     assert (project_root / "hello.txt").read_text() == "Hello, world!\n"
+
+def test_recovery_restores_prepared_merge(merge_env):
+    orch, store, _, project_root = merge_env
+
+    (project_root / "existing.bin").write_bytes(b"replacement")
+    (project_root / "new.txt").write_text("created by interrupted merge")
+
+    transaction_id = "recovery-test-1"
+
+    store.prepare_merge(
+        transaction_id,
+        PROJECT,
+        str(project_root.resolve()),
+        "a" * 64,
+        {
+            "existing.bin": (b"\x00\xfforiginal", 0o640),
+            "new.txt": None,
+        },
+        [],
+    )
+
+    recovered = recover_pending_merges(orch, project_root)
+
+    assert recovered == [transaction_id]
+    assert (project_root / "existing.bin").read_bytes() == b"\x00\xfforiginal"
+    assert (project_root / "existing.bin").stat().st_mode & 0o777 == 0o640
+    assert not (project_root / "new.txt").exists()
+    assert store.get_merge_journals(str(project_root.resolve())) == []
+
+
+def test_recovery_does_not_undo_committed_merge(merge_env):
+    orch, store, approvals, project_root = merge_env
+
+    approve_gate(approvals, "merge")
+    merge_project(orch, PROJECT, project_root)
+
+    journals = store.get_merge_journals(str(project_root.resolve()))
+
+    assert len(journals) == 1
+    assert journals[0]["status"] == "committed"
+
+    transaction_id = journals[0]["transaction_id"]
+
+    recovered = recover_pending_merges(orch, project_root)
+
+    assert recovered == [transaction_id]
+    assert (project_root / "hello.txt").read_text() == "Hello, world!\n"
+    assert store.load_state(PROJECT).stage is Stage.MERGED
+    assert store.get_merge_journals(str(project_root.resolve())) == []
+
+
+def test_recovery_failure_preserves_prepared_journal(
+    merge_env,
+    monkeypatch,
+):
+    orch, store, _, project_root = merge_env
+
+    (project_root / "new.txt").write_text("created")
+
+    transaction_id = "recovery-test-failure"
+
+    store.prepare_merge(
+        transaction_id,
+        PROJECT,
+        str(project_root.resolve()),
+        "b" * 64,
+        {"new.txt": None},
+        [],
+    )
+
+    from app.backends.filesystem import FileSystemBackend, StagingError
+
+    def fail_restore(*args, **kwargs):
+        raise StagingError("simulated restoration failure")
+
+    monkeypatch.setattr(
+        FileSystemBackend,
+        "restore_journal",
+        fail_restore,
+    )
+
+    with pytest.raises(MergeFailedError, match="cannot recover merge"):
+        recover_pending_merges(orch, project_root)
+
+    journals = store.get_merge_journals(str(project_root.resolve()))
+
+    assert len(journals) == 1
+    assert journals[0]["status"] == "prepared"
+    assert (project_root / "new.txt").read_text() == "created"
+
+
+def test_recovery_is_scoped_to_project_root(merge_env, tmp_path):
+    orch, store, _, project_root = merge_env
+
+    other_root = tmp_path / "other-project"
+    other_root.mkdir()
+
+    first_id = "recovery-scope-1"
+    second_id = "recovery-scope-2"
+
+    (project_root / "first.txt").write_text("created")
+    (other_root / "second.txt").write_text("created")
+
+    store.prepare_merge(
+        first_id,
+        PROJECT,
+        str(project_root.resolve()),
+        "c" * 64,
+        {"first.txt": None},
+        [],
+    )
+
+    store.prepare_merge(
+        second_id,
+        PROJECT,
+        str(other_root.resolve()),
+        "d" * 64,
+        {"second.txt": None},
+        [],
+    )
+
+    recovered = recover_pending_merges(orch, project_root)
+
+    assert recovered == [first_id]
+    assert not (project_root / "first.txt").exists()
+    assert (other_root / "second.txt").read_text() == "created"
+
+    remaining = store.get_merge_journals(str(other_root.resolve()))
+
+    assert len(remaining) == 1
+    assert remaining[0]["transaction_id"] == second_id
+    assert remaining[0]["status"] == "prepared"
+
+def test_merge_automatically_recovers_interrupted_transaction(merge_env):
+    orch, store, approvals, project_root = merge_env
+
+    # Simulate filesystem changes from an interrupted earlier merge.
+    (project_root / "hello.txt").write_text("partial merge")
+
+    transaction_id = "interrupted-merge"
+
+    store.prepare_merge(
+        transaction_id,
+        PROJECT,
+        str(project_root.resolve()),
+        "e" * 64,
+        {"hello.txt": None},
+        [],
+    )
+
+    approve_gate(approvals, "merge")
+
+    state = merge_project(orch, PROJECT, project_root)
+
+    # The interrupted file was removed before the new merge proceeded.
+    assert state.stage is Stage.MERGED
+    assert (project_root / "hello.txt").read_text() == "Hello, world!\n"
+
+    journals = store.get_merge_journals(str(project_root.resolve()))
+
+    # The old journal was recovered and the new one committed.
+    assert len(journals) == 1
+    assert journals[0]["status"] == "committed"
+    assert journals[0]["transaction_id"] != transaction_id

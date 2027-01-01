@@ -39,6 +39,46 @@ CREATE TABLE IF NOT EXISTS project_leases (
     generation INTEGER NOT NULL,
     expires_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS merge_journal (
+    transaction_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    candidate_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('prepared', 'committed', 'rolled_back')
+    ),
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_merge_journal_project_status
+ON merge_journal(project_id, status);
+
+CREATE TABLE IF NOT EXISTS merge_journal_files (
+    transaction_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    original_exists INTEGER NOT NULL CHECK (
+        original_exists IN (0, 1)
+    ),
+    original_content BLOB,
+    original_mode INTEGER,
+    PRIMARY KEY (transaction_id, path),
+    CHECK (
+        (original_exists = 0
+            AND original_content IS NULL
+            AND original_mode IS NULL)
+        OR
+        (original_exists = 1
+            AND original_content IS NOT NULL
+            AND original_mode IS NOT NULL)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS merge_journal_dirs (
+    transaction_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (transaction_id, path)
+);
 """
 
 
@@ -573,6 +613,391 @@ class Store:
             raise ValueError(f"stored artifact {digest} is corrupted")
 
         return row[0]
+
+    def prepare_merge(
+        self,
+        transaction_id: str,
+        project_id: str,
+        project_root: str,
+        candidate_sha256: str,
+        backups: dict[str, tuple[bytes, int] | None],
+        created_dirs: list[str],
+    ) -> None:
+        """Persist original filesystem state before applying a merge."""
+
+        if not transaction_id or not transaction_id.strip():
+            raise ValueError("transaction_id cannot be empty")
+
+        if not Path(project_root).is_absolute():
+            raise ValueError("project_root must be absolute")
+
+        if (
+            len(candidate_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in candidate_sha256)
+        ):
+            raise ValueError("invalid candidate SHA-256")
+
+        if not backups:
+            raise ValueError("merge journal needs file backups")
+
+        def validate_relative_path(value: str) -> None:
+            if (
+                not value
+                or value.startswith("/")
+                or "\\" in value
+                or any(part in ("", ".", "..") for part in value.split("/"))
+            ):
+                raise ValueError(f"invalid journal path: {value!r}")
+
+        for path, backup in backups.items():
+            validate_relative_path(path)
+
+            if backup is not None:
+                content, mode = backup
+                if not isinstance(content, bytes):
+                    raise TypeError("backup content must be bytes")
+                if not isinstance(mode, int) or mode < 0:
+                    raise ValueError("invalid backup permission mode")
+
+        if len(created_dirs) != len(set(created_dirs)):
+            raise ValueError("duplicate created directory paths")
+
+        for path in created_dirs:
+            validate_relative_path(path)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO merge_journal (
+                    transaction_id,
+                    project_id,
+                    project_root,
+                    candidate_sha256,
+                    status,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, 'prepared', ?)
+                """,
+                (
+                    transaction_id,
+                    project_id,
+                    str(Path(project_root)),
+                    candidate_sha256,
+                    time.time(),
+                ),
+            )
+
+            for path, backup in backups.items():
+                if backup is None:
+                    content = None
+                    mode = None
+                    exists = 0
+                else:
+                    content, mode = backup
+                    exists = 1
+
+                self._conn.execute(
+                    """
+                    INSERT INTO merge_journal_files (
+                        transaction_id,
+                        path,
+                        original_exists,
+                        original_content,
+                        original_mode
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        transaction_id,
+                        path,
+                        exists,
+                        content,
+                        mode,
+                    ),
+                )
+
+            for path in created_dirs:
+                self._conn.execute(
+                    """
+                    INSERT INTO merge_journal_dirs (
+                        transaction_id,
+                        path
+                    )
+                    VALUES (?, ?)
+                    """,
+                    (transaction_id, path),
+                )
+
+            self._conn.execute("COMMIT")
+
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def get_pending_merges(
+        self,
+        project_id: str | None = None,
+    ) -> list[dict]:
+        """Return prepared merge journals with their original backups."""
+
+        if project_id is None:
+            rows = self._conn.execute(
+                """
+                SELECT transaction_id, project_id, project_root,
+                       candidate_sha256, created_at
+                FROM merge_journal
+                WHERE status = 'prepared'
+                ORDER BY created_at
+                """
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT transaction_id, project_id, project_root,
+                       candidate_sha256, created_at
+                FROM merge_journal
+                WHERE status = 'prepared' AND project_id = ?
+                ORDER BY created_at
+                """,
+                (project_id,),
+            ).fetchall()
+
+        result = []
+
+        for (
+            transaction_id,
+            journal_project_id,
+            project_root,
+            candidate_sha256,
+            created_at,
+        ) in rows:
+            file_rows = self._conn.execute(
+                """
+                SELECT path, original_exists,
+                       original_content, original_mode
+                FROM merge_journal_files
+                WHERE transaction_id = ?
+                ORDER BY path
+                """,
+                (transaction_id,),
+            ).fetchall()
+
+            dir_rows = self._conn.execute(
+                """
+                SELECT path
+                FROM merge_journal_dirs
+                WHERE transaction_id = ?
+                ORDER BY path
+                """,
+                (transaction_id,),
+            ).fetchall()
+
+            backups = {}
+
+            for path, exists, content, mode in file_rows:
+                backups[path] = (
+                    (bytes(content), int(mode))
+                    if exists
+                    else None
+                )
+
+            result.append(
+                {
+                    "transaction_id": transaction_id,
+                    "project_id": journal_project_id,
+                    "project_root": project_root,
+                    "candidate_sha256": candidate_sha256,
+                    "created_at": created_at,
+                    "backups": backups,
+                    "created_dirs": [row[0] for row in dir_rows],
+                }
+            )
+
+        return result
+
+    def get_merge_journals(
+        self,
+        project_root: str | None = None,
+    ) -> list[dict]:
+        """Return merge journal metadata for a project root."""
+        if project_root is None:
+            rows = self._conn.execute(
+                """
+                SELECT transaction_id, project_id, project_root,
+                       candidate_sha256, status, created_at
+                FROM merge_journal
+                ORDER BY created_at
+                """
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT transaction_id, project_id, project_root,
+                       candidate_sha256, status, created_at
+                FROM merge_journal
+                WHERE project_root = ?
+                ORDER BY created_at
+                """,
+                (str(Path(project_root)),),
+            ).fetchall()
+
+        return [
+            {
+                "transaction_id": row[0],
+                "project_id": row[1],
+                "project_root": row[2],
+                "candidate_sha256": row[3],
+                "status": row[4],
+                "created_at": row[5],
+            }
+            for row in rows
+        ]
+
+    def delete_merge_journal(self, transaction_id: str) -> None:
+        """Delete a completed merge journal and its backup records."""
+        self._conn.execute("BEGIN IMMEDIATE")
+
+        try:
+            row = self._conn.execute(
+                """
+                SELECT status
+                FROM merge_journal
+                WHERE transaction_id = ?
+                """,
+                (transaction_id,),
+            ).fetchone()
+
+            if row is None or row[0] == "prepared":
+                raise ValueError(
+                    f"merge journal {transaction_id!r} is not completed"
+                )
+
+            self._conn.execute(
+                "DELETE FROM merge_journal_files WHERE transaction_id = ?",
+                (transaction_id,),
+            )
+            self._conn.execute(
+                "DELETE FROM merge_journal_dirs WHERE transaction_id = ?",
+                (transaction_id,),
+            )
+            self._conn.execute(
+                "DELETE FROM merge_journal WHERE transaction_id = ?",
+                (transaction_id,),
+            )
+
+            self._conn.execute("COMMIT")
+
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def finish_merge_recovery(self, transaction_id: str) -> None:
+        """Mark a prepared merge as rolled back after restoration."""
+
+        cursor = self._conn.execute(
+            """
+            UPDATE merge_journal
+            SET status = 'rolled_back'
+            WHERE transaction_id = ? AND status = 'prepared'
+            """,
+            (transaction_id,),
+        )
+
+        if cursor.rowcount != 1:
+            raise ValueError(
+                f"merge journal {transaction_id!r} is not prepared"
+            )
+
+    def commit_merge(
+        self,
+        expected_stage: Stage,
+        state: ProjectState,
+        event: AuditEvent,
+        *,
+        transaction_id: str,
+        expected_version: int,
+        lease: StageLease | None = None,
+    ) -> int:
+        """Atomically commit MERGED state, audit event, and journal."""
+
+        self._check_same_project(state, event)
+
+        if state.stage is not Stage.MERGED:
+            raise ValueError("merge commit must produce MERGED state")
+
+        self._conn.execute("BEGIN IMMEDIATE")
+
+        try:
+            row = self._conn.execute(
+                """
+                SELECT stage, version
+                FROM projects
+                WHERE project_id = ?
+                """,
+                (state.project_id,),
+            ).fetchone()
+
+            if row is None:
+                raise ProjectNotFoundError(state.project_id)
+
+            current_stage = Stage(row[0])
+            current_version = int(row[1])
+
+            if current_stage != expected_stage:
+                raise ConcurrencyError(
+                    f"expected stage {expected_stage.value}, "
+                    f"found {current_stage.value}"
+                )
+
+            if current_version != expected_version:
+                raise ConcurrencyError(
+                    f"expected version {expected_version}, "
+                    f"found {current_version}"
+                )
+
+            if lease is not None:
+                self._assert_lease_in_transaction(lease)
+
+            journal = self._conn.execute(
+                """
+                SELECT project_id, status
+                FROM merge_journal
+                WHERE transaction_id = ?
+                """,
+                (transaction_id,),
+            ).fetchone()
+
+            if (
+                journal is None
+                or journal[0] != state.project_id
+                or journal[1] != "prepared"
+            ):
+                raise ValueError("merge journal is missing or not prepared")
+
+            self._write_state(state, version=current_version + 1)
+            self._write_event(event)
+
+            cursor = self._conn.execute(
+                """
+                UPDATE merge_journal
+                SET status = 'committed'
+                WHERE transaction_id = ? AND status = 'prepared'
+                """,
+                (transaction_id,),
+            )
+
+            if cursor.rowcount != 1:
+                raise ValueError("merge journal status changed unexpectedly")
+
+            self._conn.execute("COMMIT")
+            return current_version + 1
+
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
 
     # ---------------------------------------------------------
     # Internal helpers

@@ -67,7 +67,7 @@ class Orchestrator:
         self._store = store
         self._approvals = Path(approvals_root)
         self._lease = lease
-    
+
     def with_lease(self, lease: StageLease) -> Orchestrator:
         """Create an Orchestrator bound to a specific stage lease."""
         return Orchestrator(
@@ -75,7 +75,7 @@ class Orchestrator:
             self._approvals,
             lease=lease,
         )
-    
+
     def _commit(
         self,
         expected_stage: Stage,
@@ -84,10 +84,10 @@ class Orchestrator:
     ) -> int:
         """Commit a state change with optimistic concurrency and lease fencing."""
         expected_version = self._store.get_version(state.project_id)
-    
+
         if expected_version is None:
             raise ValueError(f"unknown project {state.project_id!r}")
-    
+
         return self._store.commit(
             expected_stage,
             state,
@@ -95,6 +95,47 @@ class Orchestrator:
             expected_version=expected_version,
             lease=self._lease,
         )
+
+    def prepare_merge(
+        self,
+        transaction_id: str,
+        project_id: str,
+        project_root: str,
+        candidate_sha256: str,
+        backups: dict[str, tuple[bytes, int] | None],
+        created_dirs: list[str],
+    ) -> None:
+        """Persist merge recovery information before filesystem writes."""
+        self._store.prepare_merge(
+            transaction_id,
+            project_id,
+            project_root,
+            candidate_sha256,
+            backups,
+            created_dirs,
+        )
+
+    def get_merge_journals(
+        self,
+        project_root: str | None = None,
+    ) -> list[dict]:
+        return self._store.get_merge_journals(project_root)
+
+
+    def get_pending_merges(
+        self,
+        project_id: str | None = None,
+    ) -> list[dict]:
+        return self._store.get_pending_merges(project_id)
+
+
+    def finish_merge_recovery(self, transaction_id: str) -> None:
+        self._store.finish_merge_recovery(transaction_id)
+
+
+    def delete_merge_journal(self, transaction_id: str) -> None:
+        self._store.delete_merge_journal(transaction_id)
+
     def create_project(self, project_id: str) -> ProjectState:
         state = ProjectState(project_id)
         self._store.create_project(
@@ -115,21 +156,37 @@ class Orchestrator:
         if target in STAGE_GATE or target is Stage.REJECTED:
             raise ValueError(f"{target.value} needs submit() or reject(), not advance()")
         return self._move(project_id, target, artifact=None, evidence=evidence)
-    
-    
+
+    def advance_merge(
+        self,
+        project_id: str,
+        transaction_id: str,
+        *,
+        evidence: dict | None = None,
+    ) -> ProjectState:
+        """Commit the MERGED transition together with its journal status."""
+        return self._move(
+            project_id,
+            Stage.MERGED,
+            artifact=None,
+            evidence=evidence,
+            merge_transaction_id=transaction_id,
+        )
+
     def _move(
         self,
         project_id: str,
         target: Stage,
         artifact: tuple[str, str] | None,
         evidence: dict | None = None,
+        merge_transaction_id: str | None = None,
     ) -> ProjectState:
         current = self.load(project_id)
         if target not in ALLOWED_TRANSITIONS[current.stage]:
             raise IllegalTransitionError(
                 f"{current.stage.value} -> {target.value} is not allowed"
             )
-    
+
         payload: dict = {"from": current.stage.value, "to": target.value}
         gate = STAGE_GATE.get(current.stage)
         if gate is not None:
@@ -139,7 +196,7 @@ class Orchestrator:
                 self._record_gate_rejection(current, gate, e.record)
                 raise
             payload.update(gate=gate, decision=record.decision, reviewer=record.reviewer)
-    
+
         working = copy.deepcopy(current)
         working.transition(target)
         if artifact is not None:
@@ -148,21 +205,39 @@ class Orchestrator:
             payload.update(artifact=name, artifact_hash=digest)
         if evidence is not None:
             payload["evidence"] = dict(evidence)
-    
-        self._commit(
-            current.stage,
-            working,
-            AuditEvent(project_id, "stage_changed", ACTOR, payload),
-        )
+
+        event = AuditEvent(project_id, "stage_changed", ACTOR, payload)
+
+        if merge_transaction_id is None:
+            self._commit(current.stage, working, event)
+        else:
+            if target is not Stage.MERGED:
+                raise ValueError("merge transaction must target MERGED")
+
+            expected_version = self._store.get_version(project_id)
+
+            if expected_version is None:
+                raise ValueError(f"unknown project {project_id!r}")
+
+            self._store.commit_merge(
+                current.stage,
+                working,
+                event,
+                transaction_id=merge_transaction_id,
+                expected_version=expected_version,
+                lease=self._lease,
+            )
+
         return working
+
 
     def stash_artifact(self, text: str) -> str:
         """Store content by digest so it can be retrieved later. Returns the digest."""
         digest = sha256_text(text)
         self._store.put_artifact(digest, text)
         return digest
-    
-    
+
+
     def apply_review(
         self,
         project_id: str,
@@ -172,7 +247,7 @@ class Orchestrator:
         review_sha256: str,
     ) -> ProjectState:
         """Route a review verdict. Only the orchestrator chooses the route.
-    
+
         approve moves to testing. request_changes returns to implementation, or
         fails once the review budget is spent.
         """
@@ -341,7 +416,7 @@ class Orchestrator:
             copy.deepcopy(current),
             AuditEvent(project_id, "agent_attempt", ACTOR, payload),
         )
-        
+
     def record_task_checkpoint(
         self,
         project_id: str,
@@ -566,13 +641,13 @@ class Orchestrator:
     def get_artifact(self, digest: str) -> str:
         """Retrieve and verify a content-addressed artifact."""
         text = self._store.get_artifact(digest)
-    
+
         if text is None:
             raise GateError(f"artifact not found: {digest}")
-    
+
         return text
-    
-    
+
+
     def read_events(self, project_id: str) -> list[dict]:
         """Return the project's persisted audit history."""
         return self._store.read_events(project_id)

@@ -267,3 +267,80 @@ def test_returned_state_matches_database(env):
     orch.create_project("p1")
     returned = orch.advance("p1", Stage.PLANNING)
     assert returned == store.load_state("p1")
+
+
+def test_task_checkpoint_is_persisted_and_retrievable(env):
+    orch, store, _ = env
+
+    orch.create_project("p1")
+    orch.advance("p1", Stage.PLANNING)
+    orch.submit(
+        "p1",
+        Stage.AWAITING_SCOPE_APPROVAL,
+        "requirements",
+    )
+
+    _approve(_, "p1", "scope")
+
+    orch.submit(
+        "p1",
+        Stage.AWAITING_PLAN_APPROVAL,
+        "plan",
+    )
+
+    _approve(_, "p1", "plan")
+    orch.advance("p1", Stage.IMPLEMENTING)
+
+    output = '{"changes": []}'
+
+    digest = orch.record_task_checkpoint(
+        "p1",
+        task_id="T1",
+        task_index=0,
+        plan_sha256=sha256_text("plan"),
+        task_input_sha256=sha256_text("input"),
+        output_text=output,
+    )
+
+    checkpoints = orch.get_task_checkpoints(
+        "p1",
+        sha256_text("plan"),
+    )
+
+    assert len(checkpoints) == 1
+    assert checkpoints[0]["task_id"] == "T1"
+    assert checkpoints[0]["output_sha256"] == digest
+    assert orch.get_artifact(digest) == output
+
+    store.close()
+
+
+def test_task_checkpoints_are_filtered_by_plan(env):
+    orch, store, _ = env
+
+    orch.create_project("p1")
+    orch.advance("p1", Stage.PLANNING)
+    orch.submit("p1", Stage.AWAITING_SCOPE_APPROVAL, "requirements")
+
+    _approve(_, "p1", "scope")
+
+    orch.submit("p1", Stage.AWAITING_PLAN_APPROVAL, "plan")
+    _approve(_, "p1", "plan")
+
+    orch.advance("p1", Stage.IMPLEMENTING)
+
+    orch.record_task_checkpoint(
+        "p1",
+        task_id="T1",
+        task_index=0,
+        plan_sha256=sha256_text("plan-A"),
+        task_input_sha256=sha256_text("input"),
+        output_text='{"changes": []}',
+    )
+
+    assert orch.get_task_checkpoints(
+        "p1",
+        sha256_text("plan-B"),
+    ) == []
+
+    store.close()
