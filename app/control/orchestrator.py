@@ -16,6 +16,7 @@ from app.control.state import (
 )
 from app.control.store import (
     CheckpointConflictError,
+    StageLease,
     Store,
 )
 
@@ -56,10 +57,44 @@ class Orchestrator:
       event in the same transaction and checks the expected stage.
     """
 
-    def __init__(self, store: Store, approvals_root: str | Path) -> None:
+    def __init__(
+        self,
+        store: Store,
+        approvals_root: str | Path,
+        *,
+        lease: StageLease | None = None,
+    ) -> None:
         self._store = store
         self._approvals = Path(approvals_root)
-
+        self._lease = lease
+    
+    def with_lease(self, lease: StageLease) -> Orchestrator:
+        """Create an Orchestrator bound to a specific stage lease."""
+        return Orchestrator(
+            self._store,
+            self._approvals,
+            lease=lease,
+        )
+    
+    def _commit(
+        self,
+        expected_stage: Stage,
+        state: ProjectState,
+        event: AuditEvent,
+    ) -> int:
+        """Commit a state change with optimistic concurrency and lease fencing."""
+        expected_version = self._store.get_version(state.project_id)
+    
+        if expected_version is None:
+            raise ValueError(f"unknown project {state.project_id!r}")
+    
+        return self._store.commit(
+            expected_stage,
+            state,
+            event,
+            expected_version=expected_version,
+            lease=self._lease,
+        )
     def create_project(self, project_id: str) -> ProjectState:
         state = ProjectState(project_id)
         self._store.create_project(
@@ -114,7 +149,7 @@ class Orchestrator:
         if evidence is not None:
             payload["evidence"] = dict(evidence)
     
-        self._store.commit(
+        self._commit(
             current.stage,
             working,
             AuditEvent(project_id, "stage_changed", ACTOR, payload),
@@ -209,7 +244,7 @@ class Orchestrator:
             )
         working = copy.deepcopy(current)
         working.transition(Stage.REJECTED)
-        self._store.commit(
+        self._commit(
             current.stage,
             working,
             AuditEvent(
@@ -231,7 +266,7 @@ class Orchestrator:
         current = self.load(project_id)
         if current.stage is not Stage.TESTING:
             raise IllegalTransitionError("checks run only in the testing stage")
-        self._store.commit(
+        self._commit(
             current.stage,
             copy.deepcopy(current),
             AuditEvent(
@@ -301,7 +336,7 @@ class Orchestrator:
                 "message": error.message,
             }
 
-        self._store.commit(
+        self._commit(
             current.stage,
             copy.deepcopy(current),
             AuditEvent(project_id, "agent_attempt", ACTOR, payload),
@@ -378,6 +413,7 @@ class Orchestrator:
             task_index=task_index,
             plan_sha256=plan_sha256,
             expected_version=expected_version,
+            lease=self._lease,
         )
 
         return output_sha256
@@ -509,7 +545,7 @@ class Orchestrator:
     ) -> None:
         working = copy.deepcopy(current)
         working.transition(Stage.REJECTED)
-        self._store.commit(
+        self._commit(
             current.stage,
             working,
             AuditEvent(

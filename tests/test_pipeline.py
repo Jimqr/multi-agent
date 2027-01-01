@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+import time
 import pytest
 
 from app.backends.schemas import (
@@ -311,3 +312,113 @@ def test_testing_recovers_exact_changes_and_review(
     assert result.stage is Stage.TESTING
     assert result.action == "checks_completed"
     assert "passed" in result.message
+
+def test_pipeline_returns_stage_busy_when_another_worker_owns_lease(env):
+    orch, store, _, project_root = env
+
+    lease = store.acquire_stage_lease(
+        PROJECT,
+        Stage.CREATED,
+        ttl_seconds=60,
+    )
+
+    pipeline = make_pipeline(orch, project_root)
+
+    result = asyncio.run(pipeline.step())
+
+    assert result.action == "stage_busy"
+    assert result.paused
+    assert result.stage is Stage.CREATED
+
+    store.release_stage_lease(lease)
+
+
+def test_pipeline_releases_lease_after_successful_step(env):
+    orch, store, _, project_root = env
+
+    pipeline = make_pipeline(orch, project_root)
+
+    result = asyncio.run(pipeline.step())
+
+    assert result.stage is Stage.PLANNING
+
+    # A new worker must be able to acquire the new stage's lease.
+    lease = store.acquire_stage_lease(
+        PROJECT,
+        Stage.PLANNING,
+        ttl_seconds=60,
+    )
+
+    assert lease.stage is Stage.PLANNING
+
+    store.release_stage_lease(lease)
+
+
+def test_pipeline_releases_lease_after_stage_error(env):
+    orch, store, _, project_root = env
+
+    orch.advance(PROJECT, Stage.PLANNING)
+    pipeline = make_pipeline(orch, project_root)
+
+    with pytest.raises(ValueError, match="request is required"):
+        asyncio.run(pipeline.step())
+
+    # The failed operation must not leave an active lease behind.
+    lease = store.acquire_stage_lease(
+        PROJECT,
+        Stage.PLANNING,
+        ttl_seconds=60,
+    )
+
+    assert lease.stage is Stage.PLANNING
+
+    store.release_stage_lease(lease)
+
+def test_pipeline_heartbeat_renews_lease_during_long_operation(
+    env,
+    monkeypatch,
+):
+    orch, store, _, project_root = env
+
+    orch.advance(PROJECT, Stage.PLANNING)
+
+    pipeline = make_pipeline(
+        orch,
+        project_root,
+        lease_ttl_seconds=0.3,
+    )
+
+    async def slow_requirements(
+        orch_arg,
+        agent,
+        project_id,
+        request,
+    ):
+        # Longer than the original lease TTL.
+        time.sleep(0.8)
+    
+        orch_arg.submit(
+            project_id,
+            Stage.AWAITING_SCOPE_APPROVAL,
+            '{"summary":"requirements"}',
+        )
+        
+    monkeypatch.setattr(
+        "app.control.pipeline.plan_requirements",
+        slow_requirements,
+    )
+
+    result = asyncio.run(
+        pipeline.step(request="Create a sample project")
+    )
+
+    assert result.stage is Stage.AWAITING_SCOPE_APPROVAL
+    assert result.action == "requirements_generated"
+
+    # The completed operation must release its lease.
+    lease = store.acquire_stage_lease(
+        PROJECT,
+        Stage.AWAITING_SCOPE_APPROVAL,
+        ttl_seconds=60,
+    )
+    store.release_stage_lease(lease)
