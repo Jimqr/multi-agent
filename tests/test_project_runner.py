@@ -106,3 +106,88 @@ def test_project_runner_rejects_invalid_changes_at_schema_boundary():
             "../outside.py",
             "print('hello')\n",
         )
+        
+
+import hashlib
+
+from app.backends.schemas import CheckResult, ChangeSet
+from app.check.project_runner import ProjectRunner
+
+
+def test_run_with_snapshot_returns_original_file_hash(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    original = "print('original')\n"
+    (project / "main.py").write_text(original, encoding="utf-8")
+
+    changes = ChangeSet(
+        changes=[
+            {
+                "operation": "update",
+                "path": "main.py",
+                "content": "print('updated')\n",
+            }
+        ]
+    )
+
+    class PassingTestRunner:
+        def run_project(self, project_root):
+            assert (project_root / "main.py").read_text(
+                encoding="utf-8"
+            ) == "print('updated')\n"
+
+            return CheckResult(
+                status="passed",
+                exit_code=0,
+                stdout="",
+                stderr="",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                isolation="process_only",
+            )
+
+    runner = ProjectRunner(test_runner=PassingTestRunner())
+
+    result, snapshot = runner.run_with_snapshot(project, changes)
+
+    expected = hashlib.sha256(original.encode("utf-8")).hexdigest()
+
+    assert result.status == "passed"
+    assert snapshot == {"main.py": f"sha256:{expected}"}
+
+
+def test_run_with_snapshot_records_created_file_as_missing(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    changes = ChangeSet(
+        changes=[
+            {
+                "operation": "create",
+                "path": "new.py",
+                "content": "print('new')\n",
+            }
+        ]
+    )
+
+    class PassingTestRunner:
+        def run_project(self, project_root):
+            assert (project_root / "new.py").exists()
+
+            return CheckResult(
+                status="passed",
+                exit_code=0,
+                stdout="",
+                stderr="",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                isolation="process_only",
+            )
+
+    runner = ProjectRunner(test_runner=PassingTestRunner())
+
+    result, snapshot = runner.run_with_snapshot(project, changes)
+
+    assert result.status == "passed"
+    assert snapshot == {"new.py": "missing"}

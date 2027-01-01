@@ -38,13 +38,18 @@ class StubProjectRunner:
         self.error = error
         self.calls = []
 
-    def run(self, project_root, changes):
+    def run_with_snapshot(self, project_root, changes):
         self.calls.append((project_root, changes))
 
         if self.error:
             raise self.error
 
-        return self.response
+        snapshot = {
+            change.path: "missing"
+            for change in changes.changes
+        }
+
+        return self.response, snapshot
 
 
 def to_testing(tmp_path):
@@ -65,13 +70,13 @@ def test_passed_checks_move_to_merge_approval(flow, tmp_path):
     runner = StubProjectRunner(result("passed", 0))
 
     checked = run_checks(
-                orch,
-                PROJECT,
-                tmp_path,
-                CHANGES,
-                review=APPROVED_REVIEW,
-                runner=runner,
-            )
+        orch,
+        PROJECT,
+        tmp_path,
+        CHANGES,
+        review=APPROVED_REVIEW,
+        runner=runner,
+    )
 
     assert checked.status == "passed"
     assert runner.calls == [(tmp_path, CHANGES)]
@@ -82,21 +87,25 @@ def test_passed_checks_move_to_merge_approval(flow, tmp_path):
         event for event in events
         if event["event_type"] == "check_completed"
     ]
+
     assert len(check_events) == 1
     assert check_events[0]["payload"]["status"] == "passed"
-    
+
     state = store.load_state(PROJECT)
     assert state.stage is Stage.AWAITING_MERGE_APPROVAL
-    
+
     merge_digest = state.artifact_hashes["changes"]
     merge_text = store.get_artifact(merge_digest)
-    
+
     candidate = MergeCandidate.model_validate_json(merge_text)
-    
+
     assert candidate.changes == CHANGES
     assert candidate.review == APPROVED_REVIEW
     assert candidate.test.status == "passed"
-
+    assert candidate.baseline_snapshot == {
+        change.path: "missing"
+        for change in CHANGES.changes
+    }
 
 def test_failed_checks_return_to_implementation(flow, tmp_path):
     store, orch = flow

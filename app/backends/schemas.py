@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import json
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
@@ -92,6 +93,35 @@ class MergeCandidate(_Strict):
     changes: ChangeSet
     review: ReviewResult
     test: CheckResult
+    baseline_snapshot: dict[str, str]
+
+    @model_validator(mode="after")
+    def _validate_baseline_snapshot(self) -> "MergeCandidate":
+        expected_paths = {
+            change.path for change in self.changes.changes
+        }
+
+        if set(self.baseline_snapshot) != expected_paths:
+            raise ValueError(
+                "baseline snapshot paths must exactly match changed paths"
+            )
+
+        for change in self.changes.changes:
+            baseline = self.baseline_snapshot[change.path]
+
+            if change.operation == "create":
+                if baseline != "missing":
+                    raise ValueError(
+                        f"create operation requires missing baseline: {change.path}"
+                    )
+
+            elif change.operation == "update":
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", baseline):
+                    raise ValueError(
+                        f"update operation requires a valid SHA-256 baseline: {change.path}"
+                    )
+
+        return self
 
 
 def canonical_json(model: BaseModel) -> str:

@@ -1,8 +1,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import stat
 import tempfile
 
 from contextlib import contextmanager
@@ -32,6 +34,8 @@ EXCLUDED_FILES = {
     ".env",
 }
 
+MISSING_FILE = "missing"
+
 
 class StagingError(Exception):
     """Raised when a project cannot be staged safely."""
@@ -49,11 +53,27 @@ class FileSystemBackend:
         project_root: str | Path,
         changes: ChangeSet,
     ) -> Iterator[Path]:
-        """Yield a staged project containing the proposed changes.
+        """Yield a staged project containing the proposed changes."""
 
-        The original project is never modified.
+        with self.stage_with_snapshot(project_root, changes) as staged:
+            staged_root, _ = staged
+            yield staged_root
 
-        The returned path is valid only inside the with block.
+    @contextmanager
+    def stage_with_snapshot(
+        self,
+        project_root: str | Path,
+        changes: ChangeSet,
+    ) -> Iterator[tuple[Path, dict[str, str]]]:
+        """Yield the staged project and its pre-change file snapshot.
+
+        Snapshot values are either:
+        - "missing" for paths that did not exist.
+        - "sha256:<digest>" for existing regular files.
+
+        The snapshot is captured from the copied workspace before proposed
+        changes are applied. Therefore, it describes the exact baseline
+        against which the staged changes are tested.
         """
 
         try:
@@ -82,11 +102,20 @@ class FileSystemBackend:
 
                 self._reject_symlinks(staged_root)
 
-                for operation in changes.changes:
-                    self._apply(staged_root, operation.operation,
-                                operation.path, operation.content)
+                snapshot = self._capture_snapshot(
+                    staged_root,
+                    changes,
+                )
 
-                yield staged_root
+                for operation in changes.changes:
+                    self._apply(
+                        staged_root,
+                        operation.operation,
+                        operation.path,
+                        operation.content,
+                    )
+
+                yield staged_root, snapshot
 
         except StagingError:
             raise
@@ -94,6 +123,81 @@ class FileSystemBackend:
             raise StagingError(
                 f"staging operation failed: {exc}"
             ) from exc
+
+    @staticmethod
+    def _capture_snapshot(
+        root: Path,
+        changes: ChangeSet,
+    ) -> dict[str, str]:
+        """Capture the original state of every changed path."""
+
+        snapshot: dict[str, str] = {}
+
+        for operation in changes.changes:
+            try:
+                normalized = check_relative_path(operation.path)
+            except ValueError as exc:
+                raise StagingError(str(exc)) from exc
+
+            parts = PurePosixPath(normalized).parts
+            target = root.joinpath(*parts)
+
+            current = root
+
+            for part in parts[:-1]:
+                current = current / part
+
+                if current.is_symlink():
+                    raise StagingError(
+                        f"symlink parent is not allowed: {normalized}"
+                    )
+
+                if current.exists() and not current.is_dir():
+                    raise StagingError(
+                        f"parent component is not a directory: {normalized}"
+                    )
+
+            if target.is_symlink():
+                raise StagingError(
+                    f"target is a symlink: {normalized}"
+                )
+
+            if not target.exists():
+                if operation.operation == "update":
+                    raise StagingError(
+                        f"cannot update missing file: {normalized}"
+                    )
+
+                snapshot[normalized] = MISSING_FILE
+                continue
+
+            try:
+                metadata = target.lstat()
+            except OSError as exc:
+                raise StagingError(
+                    f"cannot inspect target file {normalized}: {exc}"
+                ) from exc
+
+            if not stat.S_ISREG(metadata.st_mode):
+                raise StagingError(
+                    f"target is not a regular file: {normalized}"
+                )
+
+            if operation.operation == "create":
+                raise StagingError(
+                    f"cannot create existing file: {normalized}"
+                )
+
+            try:
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            except OSError as exc:
+                raise StagingError(
+                    f"cannot read target file {normalized}: {exc}"
+                ) from exc
+
+            snapshot[normalized] = f"sha256:{digest}"
+
+        return snapshot
 
     @staticmethod
     def _ignore_entries(
@@ -150,7 +254,6 @@ class FileSystemBackend:
         parts = PurePosixPath(normalized).parts
         target = root.joinpath(*parts)
 
-        # Validate every existing parent component.
         current = root
 
         for part in parts[:-1]:
@@ -195,7 +298,6 @@ class FileSystemBackend:
 
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        # Confirm the resolved parent remains inside the workspace.
         resolved_parent = target.parent.resolve()
 
         try:
@@ -211,4 +313,3 @@ class FileSystemBackend:
             )
 
         target.write_text(content, encoding="utf-8")
-

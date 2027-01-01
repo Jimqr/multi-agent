@@ -200,3 +200,94 @@ def test_staging_directory_is_cleaned_up(tmp_path):
 
     assert not staged_path.exists()
 
+
+import hashlib
+
+
+def test_stage_with_snapshot_records_existing_file_hash(tmp_path):
+    from app.backends.filesystem import FileSystemBackend
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    original = "print('original')\n"
+    (project / "main.py").write_text(original, encoding="utf-8")
+
+    changes = make_changes(
+        ("update", "main.py", "print('updated')\n")
+    )
+
+    backend = FileSystemBackend()
+
+    with backend.stage_with_snapshot(project, changes) as (
+        staged_root,
+        snapshot,
+    ):
+        expected = hashlib.sha256(original.encode("utf-8")).hexdigest()
+
+        assert snapshot == {"main.py": f"sha256:{expected}"}
+        assert (staged_root / "main.py").read_text(
+            encoding="utf-8"
+        ) == "print('updated')\n"
+
+    # Original project remains unchanged.
+    assert (project / "main.py").read_text(
+        encoding="utf-8"
+    ) == original
+
+
+def test_stage_with_snapshot_records_missing_file(tmp_path):
+    from app.backends.filesystem import FileSystemBackend, MISSING_FILE
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    changes = make_changes(
+        ("create", "src/new.py", "print('new')\n")
+    )
+
+    backend = FileSystemBackend()
+
+    with backend.stage_with_snapshot(project, changes) as (
+        staged_root,
+        snapshot,
+    ):
+        assert snapshot == {"src/new.py": MISSING_FILE}
+        assert (staged_root / "src/new.py").read_text(
+            encoding="utf-8"
+        ) == "print('new')\n"
+
+
+def test_stage_with_snapshot_rejects_update_of_missing_file(tmp_path):
+    from app.backends.filesystem import FileSystemBackend, StagingError
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    changes = make_changes(
+        ("update", "missing.py", "print('updated')\n")
+    )
+
+    backend = FileSystemBackend()
+
+    with pytest.raises(StagingError, match="cannot update missing file"):
+        with backend.stage_with_snapshot(project, changes):
+            pass
+
+
+def test_stage_with_snapshot_rejects_create_of_existing_file(tmp_path):
+    from app.backends.filesystem import FileSystemBackend, StagingError
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("original\n", encoding="utf-8")
+
+    changes = make_changes(
+        ("create", "main.py", "new\n")
+    )
+
+    backend = FileSystemBackend()
+
+    with pytest.raises(StagingError, match="cannot create existing file"):
+        with backend.stage_with_snapshot(project, changes):
+            pass

@@ -43,7 +43,10 @@ def run_checks(
     runner = runner or ProjectRunner()
 
     try:
-        result = runner.run(project_root, changes)
+        result, baseline_snapshot = runner.run_with_snapshot(
+                            project_root,
+                            changes,
+                        )
     except ProjectRunnerError as exc:
         orch.advance(
             project_id,
@@ -62,6 +65,7 @@ def run_checks(
             changes=changes,
             review=review,
             test=result,
+            baseline_snapshot=baseline_snapshot,
         )
         orch.submit(
             project_id,

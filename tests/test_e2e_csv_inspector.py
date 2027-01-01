@@ -20,6 +20,13 @@ from app.control.store import Store
 
 PROJECT = "csv-inspector"
 
+def synthetic_snapshot(changes):
+    """Snapshot for TestRunner.run(changes) with an empty base."""
+    return {
+        change.path: "missing"
+        for change in changes.changes
+    }
+
 
 def approve(root, gate):
     path = root / PROJECT / f"{gate}.json"
@@ -75,7 +82,12 @@ def test_csv_inspector_passes_all_three_gates(env):
     assert result.status == "passed"
     assert result.isolation == "process_only"
 
-    candidate = MergeCandidate(changes=changes, review=review, test=result)
+    candidate = MergeCandidate(
+        changes=changes,
+        review=review,
+        test=result,
+        baseline_snapshot=synthetic_snapshot(changes),
+    )
     orch.submit(PROJECT, Stage.AWAITING_MERGE_APPROVAL, canonical_json(candidate))
     approve(root, "merge")
     orch.advance(PROJECT, Stage.MERGED)
@@ -92,7 +104,12 @@ def test_merge_approval_is_bound_to_changes_review_and_check(env):
     orch, store, root, backend, runner = env
     _through_plan_approval(orch, root, backend)
     changes, review, result = implement_until_tests_pass(orch, store, backend, runner)
-    candidate = MergeCandidate(changes=changes, review=review, test=result)
+    candidate = MergeCandidate(
+        changes=changes,
+        review=review,
+        test=result,
+        baseline_snapshot=synthetic_snapshot(changes),
+    )
     orch.submit(PROJECT, Stage.AWAITING_MERGE_APPROVAL, canonical_json(candidate))
 
     merge_event = [
@@ -127,7 +144,12 @@ def test_merge_without_approval_is_blocked(env):
     orch, store, root, backend, runner = env
     _through_plan_approval(orch, root, backend)
     changes, review, result = implement_until_tests_pass(orch, store, backend, runner)
-    candidate = MergeCandidate(changes=changes, review=review, test=result)
+    candidate = MergeCandidate(
+        changes=changes,
+        review=review,
+        test=result,
+        baseline_snapshot=synthetic_snapshot(changes),
+    )
     orch.submit(PROJECT, Stage.AWAITING_MERGE_APPROVAL, canonical_json(candidate))
     from app.control.gates import GateNotApproved
     with pytest.raises(GateNotApproved):
