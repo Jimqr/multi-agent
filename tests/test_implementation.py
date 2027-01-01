@@ -51,7 +51,7 @@ def update(path, content):
     }
 
 
-def prepare_implementation(tmp_path):
+def prepare_implementation(tmp_path, plan_data=PLAN):
     store = Store(tmp_path / "t.db")
     approvals_root = tmp_path / "approvals"
 
@@ -72,7 +72,7 @@ def prepare_implementation(tmp_path):
         plan_tasks(
             orch,
             make_planner(
-                StubProvider([json.dumps(PLAN)])
+                StubProvider([json.dumps(plan_data)])
             ),
             PROJECT,
         )
@@ -366,5 +366,78 @@ def test_implementation_resumes_after_restart_without_repeating_completed_task(
 
     # The original project remains untouched.
     assert list(project_root.iterdir()) == []
+
+    restarted_store.close()
+
+def test_restart_rejects_checkpoint_when_declared_input_changes(
+    tmp_path,
+    monkeypatch,
+):
+    plan_data = json.loads(json.dumps(PLAN))
+    plan_data["tasks"][0]["files_to_read"] = ["config.py"]
+
+    store, orch, project_root = prepare_implementation(
+        tmp_path,
+        plan_data=plan_data,
+    )
+
+    config = project_root / "config.py"
+    config.write_text("DEBUG = True\n")
+
+    class SimulatedCrash(BaseException):
+        pass
+
+    original_record = orch.record_task_checkpoint
+
+    def record_then_crash(*args, **kwargs):
+        original_record(*args, **kwargs)
+        raise SimulatedCrash("simulated process termination")
+
+    monkeypatch.setattr(
+        orch,
+        "record_task_checkpoint",
+        record_then_crash,
+    )
+
+    first_provider = StubProvider(valid_task_responses())
+
+    with pytest.raises(SimulatedCrash):
+        asyncio.run(
+            implement_tasks(
+                orch,
+                make_implementer(first_provider),
+                PROJECT,
+                project_root,
+            )
+        )
+
+    assert len(first_provider.requests) == 1
+
+    # Change an input that T1 explicitly declared it would read.
+    config.write_text("DEBUG = False\n")
+
+    store.close()
+
+    restarted_store = Store(tmp_path / "t.db")
+    restarted_orch = Orchestrator(
+        restarted_store,
+        tmp_path / "approvals",
+    )
+
+    restarted_provider = StubProvider([])
+
+    with pytest.raises(ImplementationFailedError):
+        asyncio.run(
+            implement_tasks(
+                restarted_orch,
+                make_implementer(restarted_provider),
+                PROJECT,
+                project_root,
+            )
+        )
+
+    # The stale checkpoint must not be silently reused or rerun.
+    assert restarted_provider.requests == []
+    assert restarted_orch.load(PROJECT).stage is Stage.FAILED
 
     restarted_store.close()
