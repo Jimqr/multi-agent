@@ -291,3 +291,99 @@ def test_stage_with_snapshot_rejects_create_of_existing_file(tmp_path):
     with pytest.raises(StagingError, match="cannot create existing file"):
         with backend.stage_with_snapshot(project, changes):
             pass
+
+def test_apply_transaction_updates_and_creates_files(tmp_path):
+    import hashlib
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    original = "old content"
+    (project / "main.py").write_text(original, encoding="utf-8")
+
+    changes = make_changes(
+        ("update", "main.py", "new content"),
+        ("create", "src/new.py", "created content"),
+    )
+
+    snapshot = {
+        "main.py": (
+            "sha256:"
+            + hashlib.sha256(original.encode()).hexdigest()
+        ),
+        "src/new.py": "missing",
+    }
+
+    with FileSystemBackend().apply_transaction(
+        project, changes, snapshot
+    ):
+        assert (project / "main.py").read_text() == "new content"
+        assert (project / "src/new.py").read_text() == "created content"
+
+    assert (project / "main.py").read_text() == "new content"
+
+
+def test_apply_transaction_rejects_stale_file_without_writing(tmp_path):
+    import hashlib
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    (project / "first.py").write_text("first")
+    (project / "second.py").write_text("changed outside")
+
+    changes = make_changes(
+        ("update", "first.py", "updated first"),
+        ("update", "second.py", "updated second"),
+    )
+
+    snapshot = {
+        "first.py": (
+            "sha256:"
+            + hashlib.sha256(b"first").hexdigest()
+        ),
+        "second.py": (
+            "sha256:"
+            + hashlib.sha256(b"original second").hexdigest()
+        ),
+    }
+
+    with pytest.raises(StagingError, match="baseline mismatch"):
+        with FileSystemBackend().apply_transaction(
+            project, changes, snapshot
+        ):
+            pass
+
+    assert (project / "first.py").read_text() == "first"
+    assert (project / "second.py").read_text() == "changed outside"
+
+
+def test_apply_transaction_rolls_back_on_body_exception(tmp_path):
+    import hashlib
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    (project / "main.py").write_text("original")
+
+    changes = make_changes(
+        ("update", "main.py", "updated"),
+        ("create", "new.py", "new file"),
+    )
+
+    snapshot = {
+        "main.py": (
+            "sha256:"
+            + hashlib.sha256(b"original").hexdigest()
+        ),
+        "new.py": "missing",
+    }
+
+    with pytest.raises(RuntimeError):
+        with FileSystemBackend().apply_transaction(
+            project, changes, snapshot
+        ):
+            raise RuntimeError("simulated failure")
+
+    assert (project / "main.py").read_text() == "original"
+    assert not (project / "new.py").exists()

@@ -199,6 +199,228 @@ class FileSystemBackend:
 
         return snapshot
 
+    @contextmanager
+    def apply_transaction(
+        self,
+        project_root: str | Path,
+        changes: ChangeSet,
+        baseline_snapshot: dict[str, str],
+    ) -> Iterator[None]:
+        """Apply changes with baseline verification and exception rollback.
+
+        All targets are checked before the first write. If applying changes
+        or executing the transaction body raises, previously changed files
+        are restored.
+        """
+        try:
+            root = Path(project_root).resolve(strict=True)
+        except OSError as exc:
+            raise StagingError(
+                f"cannot resolve project directory: {exc}"
+            ) from exc
+
+        if not root.is_dir():
+            raise StagingError("project_root must be a directory")
+
+        expected_paths = {change.path for change in changes.changes}
+
+        if set(baseline_snapshot) != expected_paths:
+            raise StagingError(
+                "baseline snapshot paths must exactly match changed paths"
+            )
+
+        # Preflight every target and preserve original contents and modes.
+        backups: dict[str, tuple[bytes, int] | None] = {}
+
+        for operation in changes.changes:
+            normalized = check_relative_path(operation.path)
+            target = self._safe_target(root, normalized)
+            expected = baseline_snapshot[normalized]
+
+            if target.is_symlink():
+                raise StagingError(f"target is a symlink: {normalized}")
+
+            if not target.exists():
+                if operation.operation != "create" or expected != MISSING_FILE:
+                    raise StagingError(
+                        f"baseline mismatch: {normalized} should exist"
+                    )
+
+                backups[normalized] = None
+                continue
+
+            try:
+                metadata = target.lstat()
+            except OSError as exc:
+                raise StagingError(
+                    f"cannot inspect {normalized}: {exc}"
+                ) from exc
+
+            if not stat.S_ISREG(metadata.st_mode):
+                raise StagingError(
+                    f"target is not a regular file: {normalized}"
+                )
+
+            if operation.operation == "create":
+                raise StagingError(
+                    f"cannot create existing file: {normalized}"
+                )
+
+            try:
+                original = target.read_bytes()
+            except OSError as exc:
+                raise StagingError(
+                    f"cannot read {normalized}: {exc}"
+                ) from exc
+
+            digest = hashlib.sha256(original).hexdigest()
+
+            if expected != f"sha256:{digest}":
+                raise StagingError(
+                    f"baseline mismatch: {normalized} has changed"
+                )
+
+            backups[normalized] = (
+                original,
+                stat.S_IMODE(metadata.st_mode),
+            )
+
+        applied: list[str] = []
+        created_directories: list[Path] = []
+
+        try:
+            for operation in changes.changes:
+                normalized = operation.path
+                target = self._safe_target(root, normalized)
+
+                missing_parents = []
+                parent = target.parent
+
+                while parent != root and not parent.exists():
+                    missing_parents.append(parent)
+                    parent = parent.parent
+
+                for directory in reversed(missing_parents):
+                    directory.mkdir()
+                    created_directories.append(directory)
+
+                self._atomic_write(
+                    target,
+                    operation.content,
+                    backups[normalized],
+                )
+
+                applied.append(normalized)
+
+            yield
+
+        except BaseException:
+            rollback_errors = []
+
+            for normalized in reversed(applied):
+                target = self._safe_target(root, normalized)
+                backup = backups[normalized]
+
+                try:
+                    if backup is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        original, mode = backup
+                        self._atomic_write(
+                            target,
+                            original.decode("utf-8"),
+                            backup,
+                            binary_content=original,
+                        )
+                        os.chmod(target, mode)
+
+                except OSError as exc:
+                    rollback_errors.append(
+                        f"{normalized}: {exc}"
+                    )
+
+            for directory in reversed(created_directories):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+
+            if rollback_errors:
+                raise StagingError(
+                    "rollback incomplete: " + "; ".join(rollback_errors)
+                )
+
+            raise
+
+    @staticmethod
+    def _safe_target(root: Path, relative_path: str) -> Path:
+        """Resolve a relative target while rejecting unsafe parents."""
+
+        normalized = check_relative_path(relative_path)
+        target = root.joinpath(*PurePosixPath(normalized).parts)
+
+        current = root
+
+        for part in PurePosixPath(normalized).parts[:-1]:
+            current = current / part
+
+            if current.is_symlink():
+                raise StagingError(
+                    f"symlink parent is not allowed: {normalized}"
+                )
+
+            if current.exists() and not current.is_dir():
+                raise StagingError(
+                    f"parent component is not a directory: {normalized}"
+                )
+
+        return target
+
+    @staticmethod
+    def _atomic_write(
+        target: Path,
+        content: str,
+        backup: tuple[bytes, int] | None,
+        *,
+        binary_content: bytes | None = None,
+    ) -> None:
+        """Write a sibling temporary file and atomically replace the target."""
+
+        temporary_path = None
+
+        try:
+            fd, name = tempfile.mkstemp(
+                prefix=f".{target.name}.",
+                suffix=".merge-tmp",
+                dir=target.parent,
+            )
+            temporary_path = Path(name)
+
+            with os.fdopen(fd, "wb") as temporary:
+                data = (
+                    binary_content
+                    if binary_content is not None
+                    else content.encode("utf-8")
+                )
+                temporary.write(data)
+
+            if backup is not None:
+                os.chmod(temporary_path, backup[1])
+            else:
+                # New files use a conventional readable source-file mode.
+                os.chmod(temporary_path, 0o644)
+
+            os.replace(temporary_path, target)
+
+        except OSError as exc:
+            raise StagingError(
+                f"cannot write {target.name}: {exc}"
+            ) from exc
+
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
     @staticmethod
     def _ignore_entries(
         directory: str,
