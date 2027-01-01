@@ -35,6 +35,8 @@ class ProjectExistsError(Exception):
 class ProjectNotFoundError(Exception):
     pass
 
+class CheckpointConflictError(Exception):
+    """A task checkpoint already exists for this plan and task identity."""
 
 class ConcurrencyError(Exception):
     """The persisted stage no longer matches the stage the caller started from."""
@@ -117,6 +119,93 @@ class Store:
             self._write_event(event)
             self._conn.execute("COMMIT")
             return new_version
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+    
+    def commit_task_checkpoint(
+        self,
+        state: ProjectState,
+        event: AuditEvent,
+        *,
+        task_id: str,
+        task_index: int,
+        plan_sha256: str,
+        expected_version: int,
+    ) -> int:
+        """Atomically validate uniqueness and persist a task checkpoint."""
+
+        self._check_same_project(state, event)
+
+        if state.stage is not Stage.IMPLEMENTING:
+            raise ValueError("checkpoint state must be IMPLEMENTING")
+
+        self._conn.execute("BEGIN IMMEDIATE")
+
+        try:
+            row = self._conn.execute(
+                "SELECT stage, version FROM projects WHERE project_id=?",
+                (state.project_id,),
+            ).fetchone()
+
+            if row is None:
+                raise ProjectNotFoundError(state.project_id)
+
+            current_stage = Stage(row[0])
+            current_version = int(row[1])
+
+            if current_stage is not Stage.IMPLEMENTING:
+                raise ConcurrencyError(
+                    f"expected stage IMPLEMENTING, "
+                    f"found {current_stage.value}"
+                )
+
+            if current_version != expected_version:
+                raise ConcurrencyError(
+                    f"expected version {expected_version}, "
+                    f"found {current_version}"
+                )
+
+            rows = self._conn.execute(
+                "SELECT event_json FROM audit_events WHERE project_id=?",
+                (state.project_id,),
+            ).fetchall()
+
+            for (event_json,) in rows:
+                existing = json.loads(event_json)
+
+                if existing.get("event_type") != (
+                    "implementation_task_completed"
+                ):
+                    continue
+
+                payload = existing.get("payload")
+
+                if not isinstance(payload, dict):
+                    raise ValueError(
+                        "existing checkpoint has an invalid payload"
+                    )
+
+                if payload.get("plan_sha256") != plan_sha256:
+                    continue
+
+                if (
+                    payload.get("task_id") == task_id
+                    or payload.get("task_index") == task_index
+                ):
+                    raise CheckpointConflictError(
+                        "checkpoint already exists for this task "
+                        "or task index"
+                    )
+
+            new_version = current_version + 1
+
+            self._write_state(state, version=new_version)
+            self._write_event(event)
+
+            self._conn.execute("COMMIT")
+            return new_version
+
         except Exception:
             self._conn.execute("ROLLBACK")
             raise

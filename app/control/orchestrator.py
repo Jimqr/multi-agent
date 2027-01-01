@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import copy
 from pathlib import Path
 
@@ -13,7 +14,10 @@ from app.control.state import (
     ProjectState,
     Stage,
 )
-from app.control.store import Store
+from app.control.store import (
+    CheckpointConflictError,
+    Store,
+)
 
 MAX_REVIEW_ROUNDS = 3
 
@@ -32,6 +36,12 @@ GATE_ARTIFACT: dict[str, str] = {
     "merge": "changes",
 }
 
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+def _valid_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(
+        SHA256_PATTERN.fullmatch(value)
+    )
 
 class Orchestrator:
     """The only code that advances project state.
@@ -296,7 +306,175 @@ class Orchestrator:
             copy.deepcopy(current),
             AuditEvent(project_id, "agent_attempt", ACTOR, payload),
         )
+        
+    def record_task_checkpoint(
+        self,
+        project_id: str,
+        *,
+        task_id: str,
+        task_index: int,
+        plan_sha256: str,
+        task_input_sha256: str,
+        output_text: str,
+    ) -> str:
+        """Persist a completed implementation task."""
 
+        if (
+            not isinstance(task_id, str)
+            or not task_id
+            or task_id != task_id.strip()
+        ):
+            raise ValueError("task_id must be a non-empty trimmed string")
+
+        if (
+            not isinstance(task_index, int)
+            or isinstance(task_index, bool)
+            or task_index < 0
+        ):
+            raise ValueError("task_index must be a non-negative integer")
+
+        if not _valid_sha256(plan_sha256):
+            raise ValueError("plan_sha256 must be a lowercase SHA-256 hash")
+
+        if not _valid_sha256(task_input_sha256):
+            raise ValueError(
+                "task_input_sha256 must be a lowercase SHA-256 hash"
+            )
+
+        if not isinstance(output_text, str):
+            raise ValueError("output_text must be a string")
+
+        current = self.load(project_id)
+
+        if current.stage is not Stage.IMPLEMENTING:
+            raise IllegalTransitionError(
+                "task checkpoints can only be recorded during implementation"
+            )
+
+        expected_version = self._store.get_version(project_id)
+
+        if expected_version is None:
+            raise ValueError(f"unknown project {project_id!r}")
+
+        output_sha256 = self.stash_artifact(output_text)
+
+        event = AuditEvent(
+            project_id,
+            "implementation_task_completed",
+            ACTOR,
+            {
+                "task_id": task_id,
+                "task_index": task_index,
+                "plan_sha256": plan_sha256,
+                "task_input_sha256": task_input_sha256,
+                "output_sha256": output_sha256,
+            },
+        )
+
+        self._store.commit_task_checkpoint(
+            copy.deepcopy(current),
+            event,
+            task_id=task_id,
+            task_index=task_index,
+            plan_sha256=plan_sha256,
+            expected_version=expected_version,
+        )
+
+        return output_sha256
+
+    def get_task_checkpoints(
+        self,
+        project_id: str,
+        plan_sha256: str,
+    ) -> list[dict]:
+        """Retrieve verified task checkpoints for one approved plan."""
+
+        if not _valid_sha256(plan_sha256):
+            raise ValueError("plan_sha256 must be a lowercase SHA-256 hash")
+
+        checkpoints = []
+        seen_ids = set()
+        seen_indexes = set()
+
+        for event in self.read_events(project_id):
+            if event.get("event_type") != (
+                "implementation_task_completed"
+            ):
+                continue
+
+            payload = event.get("payload")
+
+            if not isinstance(payload, dict):
+                raise GateError("checkpoint has an invalid payload")
+
+            checkpoint_plan = payload.get("plan_sha256")
+
+            if not _valid_sha256(checkpoint_plan):
+                raise GateError("checkpoint has an invalid plan hash")
+
+            if checkpoint_plan != plan_sha256:
+                continue
+
+            task_id = payload.get("task_id")
+            task_index = payload.get("task_index")
+            task_input_sha256 = payload.get("task_input_sha256")
+            output_sha256 = payload.get("output_sha256")
+
+            if (
+                not isinstance(task_id, str)
+                or not task_id
+                or task_id != task_id.strip()
+            ):
+                raise GateError("checkpoint has an invalid task ID")
+
+            if (
+                not isinstance(task_index, int)
+                or isinstance(task_index, bool)
+                or task_index < 0
+            ):
+                raise GateError("checkpoint has an invalid task index")
+
+            if not _valid_sha256(task_input_sha256):
+                raise GateError(
+                    "checkpoint has an invalid task input hash"
+                )
+
+            if not _valid_sha256(output_sha256):
+                raise GateError("checkpoint has an invalid output hash")
+
+            if task_id in seen_ids:
+                raise GateError(
+                    f"duplicate checkpoint task ID: {task_id}"
+                )
+
+            if task_index in seen_indexes:
+                raise GateError(
+                    f"duplicate checkpoint task index: {task_index}"
+                )
+
+            try:
+                artifact = self.get_artifact(output_sha256)
+            except GateError as exc:
+                raise GateError(
+                    f"checkpoint artifact is missing: {output_sha256}"
+                ) from exc
+            except ValueError as exc:
+                raise GateError(
+                    f"checkpoint artifact is corrupted: {output_sha256}"
+                ) from exc
+
+            if artifact is None:
+                raise GateError(
+                    f"checkpoint artifact is missing: {output_sha256}"
+                )
+
+            seen_ids.add(task_id)
+            seen_indexes.add(task_index)
+            checkpoints.append(payload)
+
+        checkpoints.sort(key=lambda item: item["task_index"])
+
+        return checkpoints
     def ensure_pending_gate(self, project_id: str) -> Path | None:
         """Repair the gate file and review copy for the current approval stage.
 
@@ -348,3 +526,17 @@ class Orchestrator:
                 },
             ),
         )
+
+    def get_artifact(self, digest: str) -> str:
+        """Retrieve and verify a content-addressed artifact."""
+        text = self._store.get_artifact(digest)
+    
+        if text is None:
+            raise GateError(f"artifact not found: {digest}")
+    
+        return text
+    
+    
+    def read_events(self, project_id: str) -> list[dict]:
+        """Return the project's persisted audit history."""
+        return self._store.read_events(project_id)
