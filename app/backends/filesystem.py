@@ -328,7 +328,7 @@ class FileSystemBackend:
                         original, mode = backup
                         self._atomic_write(
                             target,
-                            original.decode("utf-8"),
+                            "",
                             backup,
                             binary_content=original,
                         )

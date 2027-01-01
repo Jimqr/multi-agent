@@ -387,3 +387,30 @@ def test_apply_transaction_rolls_back_on_body_exception(tmp_path):
 
     assert (project / "main.py").read_text() == "original"
     assert not (project / "new.py").exists()
+    
+def test_apply_transaction_rolls_back_binary_file(tmp_path):
+    import hashlib
+
+    project = tmp_path / "project"
+    project.mkdir()
+
+    original = b"\x89PNG\r\n\x1a\n\x00\xff\xfe"
+    (project / "image.bin").write_bytes(original)
+
+    changes = make_changes(
+        ("update", "image.bin", "replacement content"),
+    )
+
+    snapshot = {
+        "image.bin": (
+            "sha256:" + hashlib.sha256(original).hexdigest()
+        ),
+    }
+
+    with pytest.raises(RuntimeError):
+        with FileSystemBackend().apply_transaction(
+            project, changes, snapshot
+        ):
+            raise RuntimeError("simulated failure")
+
+    assert (project / "image.bin").read_bytes() == original
