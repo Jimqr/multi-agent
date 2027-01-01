@@ -276,3 +276,95 @@ def test_implementation_rejects_wrong_stage(tmp_path):
     assert orch.load(PROJECT).stage is Stage.CREATED
 
     store.close()
+
+def test_implementation_resumes_after_restart_without_repeating_completed_task(
+    tmp_path,
+    monkeypatch,
+):
+    store, orch, project_root = prepare_implementation(tmp_path)
+
+    database_path = tmp_path / "t.db"
+    approvals_root = tmp_path / "approvals"
+
+    class SimulatedCrash(BaseException):
+        pass
+
+    original_record = orch.record_task_checkpoint
+
+    def record_then_crash(*args, **kwargs):
+        original_record(*args, **kwargs)
+        raise SimulatedCrash("simulated process termination")
+
+    monkeypatch.setattr(
+        orch,
+        "record_task_checkpoint",
+        record_then_crash,
+    )
+
+    first_provider = StubProvider(valid_task_responses())
+    first_agent = make_implementer(first_provider)
+
+    with pytest.raises(SimulatedCrash):
+        asyncio.run(
+            implement_tasks(
+                orch,
+                first_agent,
+                PROJECT,
+                project_root,
+            )
+        )
+
+    # T1 completed and its checkpoint was persisted.
+    assert len(first_provider.requests) == 1
+    assert orch.load(PROJECT).stage is Stage.IMPLEMENTING
+    assert len(
+        orch.get_task_checkpoints(
+            PROJECT,
+            orch.load(PROJECT).artifact_hashes["plan"],
+        )
+    ) == 1
+
+    # Simulate process termination and reopen the database.
+    store.close()
+
+    restarted_store = Store(database_path)
+    restarted_orch = Orchestrator(
+        restarted_store,
+        approvals_root,
+    )
+
+    # Only T2's response is available after restart.
+    second_provider = StubProvider(
+        [valid_task_responses()[1]]
+    )
+    second_agent = make_implementer(second_provider)
+
+    result = asyncio.run(
+        implement_tasks(
+            restarted_orch,
+            second_agent,
+            PROJECT,
+            project_root,
+        )
+    )
+
+    assert restarted_orch.load(PROJECT).stage is Stage.REVIEWING
+
+    # T1 was recovered, not sent to the agent again.
+    assert len(second_provider.requests) == 1
+
+    operations = {
+        operation.path: operation
+        for operation in result.changes
+    }
+
+    assert len(operations) == 4
+    assert operations["src/csv_inspector/main.py"].operation == "create"
+    assert "encoding='utf-8'" in (
+        operations["src/csv_inspector/main.py"].content
+    )
+
+    # The original project remains untouched.
+    assert list(project_root.iterdir()) == []
+
+    restarted_store.close()

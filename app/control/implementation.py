@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -5,6 +6,7 @@ from pathlib import Path
 from app.agents.implementer import (
     ImplementationRequest,
     ProjectFile,
+    verify_changes,
 )
 from app.agents.planner import PlannerArtifact
 from app.backends.schemas import (
@@ -12,6 +14,7 @@ from app.backends.schemas import (
     FileOperation,
     canonical_json,
 )
+from app.control.audit import sha256_text
 from app.control.orchestrator import Orchestrator
 from app.control.planning import (
     MAX_ATTEMPTS,
@@ -36,7 +39,6 @@ def _read_project_file(root: Path, relative_path: str) -> str:
     """Read one safe, regular UTF-8 project file."""
 
     candidate = root / relative_path
-
     current = root
 
     for part in Path(relative_path).parts:
@@ -134,6 +136,7 @@ def _mark_failed(
             evidence={"reason": reason},
         )
 
+
 def _verify_task_completeness(changes, task) -> list[str]:
     expected = (
         set(task.files_to_create)
@@ -150,6 +153,79 @@ def _verify_task_completeness(changes, task) -> list[str]:
         for path in sorted(expected - actual)
     ]
 
+
+def _validate_task_changes(
+    changes: ChangeSet,
+    request: ImplementationRequest,
+    task,
+) -> None:
+    """Apply the same validation to new and recovered task outputs."""
+
+    completeness_errors = _verify_task_completeness(
+        changes,
+        task,
+    )
+
+    if completeness_errors:
+        raise ImplementationFailedError(
+            f"{task.id} returned incomplete changes: "
+            + "; ".join(completeness_errors)
+        )
+
+    errors = verify_changes(changes, request)
+
+    if errors:
+        raise ImplementationFailedError(
+            f"{task.id} returned invalid changes: "
+            + "; ".join(errors)
+        )
+
+
+def _apply_task_changes(
+    changes: ChangeSet,
+    task_scope,
+    task_id: str,
+    overlay: dict[str, str],
+    created_paths: set[str],
+    consolidated: dict[str, FileOperation],
+) -> None:
+    """Apply validated task output to the in-memory accumulated result."""
+
+    allowed_create = set(task_scope.files_to_create)
+    allowed_update = set(task_scope.files_to_update)
+
+    for operation in changes.changes:
+        path = operation.path
+
+        if operation.operation == "create":
+            if path not in allowed_create:
+                raise ImplementationFailedError(
+                    f"{task_id} attempted unauthorized create: {path}"
+                )
+
+            created_paths.add(path)
+
+        elif operation.operation == "update":
+            if path not in allowed_update:
+                raise ImplementationFailedError(
+                    f"{task_id} attempted unauthorized update: {path}"
+                )
+
+        overlay[path] = operation.content
+
+        final_operation = (
+            "create"
+            if path in created_paths
+            else "update"
+        )
+
+        consolidated[path] = FileOperation(
+            operation=final_operation,
+            path=path,
+            content=operation.content,
+        )
+
+
 async def implement_tasks(
     orch: Orchestrator,
     agent,
@@ -159,8 +235,8 @@ async def implement_tasks(
 ) -> ChangeSet:
     """Execute approved implementation tasks sequentially.
 
-    Each task receives only its authorized file context. Changes from
-    earlier tasks are maintained in an in-memory overlay.
+    Completed tasks are recovered from persistent checkpoints.
+    Remaining tasks execute normally, using the reconstructed overlay.
 
     The original project is never modified.
     """
@@ -184,6 +260,13 @@ async def implement_tasks(
             approved_text
         )
 
+        plan_sha256 = state.artifact_hashes.get("plan")
+
+        if not isinstance(plan_sha256, str) or not plan_sha256:
+            raise ImplementationFailedError(
+                "approved plan artifact hash is missing"
+            )
+
         resolved = ScopeResolver().resolve(
             project_root,
             plan,
@@ -191,17 +274,56 @@ async def implement_tasks(
 
         root = resolved.project_root
 
-        # Latest content produced by earlier tasks.
+        # Recover checkpoints belonging to this exact approved plan.
+        checkpoints = orch.get_task_checkpoints(
+            project_id,
+            plan_sha256,
+        )
+
+        checkpoints_by_index: dict[int, dict] = {}
+
+        for checkpoint in checkpoints:
+            index = checkpoint.get("task_index")
+
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise ImplementationFailedError(
+                    "checkpoint contains an invalid task index"
+                )
+
+            if index < 0 or index >= len(plan.tasks):
+                raise ImplementationFailedError(
+                    f"checkpoint task index is out of range: {index}"
+                )
+
+            if index in checkpoints_by_index:
+                raise ImplementationFailedError(
+                    f"duplicate checkpoint for task index {index}"
+                )
+
+            checkpoints_by_index[index] = checkpoint
+
+        # A later checkpoint without an earlier one cannot be safely
+        # reconstructed because its input may depend on earlier output.
+        if checkpoints_by_index:
+            highest_index = max(checkpoints_by_index)
+
+            missing = [
+                index
+                for index in range(highest_index + 1)
+                if index not in checkpoints_by_index
+            ]
+
+            if missing:
+                raise ImplementationFailedError(
+                    "implementation checkpoint sequence has gaps: "
+                    + ", ".join(map(str, missing))
+                )
+
         overlay: dict[str, str] = {}
-
-        # Paths created during this plan remain create operations
-        # even if a later dependent task updates them.
         created_paths: set[str] = set()
-
-        # One final operation per path.
         consolidated: dict[str, FileOperation] = {}
 
-        for task in plan.tasks:
+        for task_index, task in enumerate(plan.tasks):
             task_scope = resolved.for_task(task.id)
 
             project_files = _build_context(
@@ -215,80 +337,84 @@ async def implement_tasks(
                 project_files=project_files,
             )
 
-            changes = await run_stage(
-                orch,
-                agent,
-                project_id,
-                Stage.IMPLEMENTING,
-                canonical_json(request),
-                max_attempts,
-                artifact_validator=lambda result: _verify_task_completeness(
-                    result,
+            request_text = canonical_json(request)
+            input_sha256 = sha256_text(request_text)
+
+            checkpoint = checkpoints_by_index.get(task_index)
+
+            if checkpoint is not None:
+                if checkpoint.get("task_id") != task.id:
+                    raise ImplementationFailedError(
+                        f"checkpoint task mismatch at index {task_index}: "
+                        f"expected {task.id!r}, "
+                        f"found {checkpoint.get('task_id')!r}"
+                    )
+
+                if checkpoint.get("task_input_sha256") != input_sha256:
+                    raise ImplementationFailedError(
+                        f"{task.id} checkpoint input does not match "
+                        "the reconstructed task input"
+                    )
+
+                output_sha256 = checkpoint.get("output_sha256")
+
+                if not isinstance(output_sha256, str):
+                    raise ImplementationFailedError(
+                        f"{task.id} checkpoint has an invalid output hash"
+                    )
+
+                try:
+                    output_text = orch.get_artifact(output_sha256)
+                    changes = ChangeSet.model_validate_json(output_text)
+                except Exception as exc:
+                    raise ImplementationFailedError(
+                        f"cannot recover checkpoint for {task.id}: {exc}"
+                    ) from exc
+
+                _validate_task_changes(
+                    changes,
+                    request,
                     task,
-                ),
-            )
-            
-            completeness_errors = _verify_task_completeness(
+                )
+
+            else:
+                changes = await run_stage(
+                    orch,
+                    agent,
+                    project_id,
+                    Stage.IMPLEMENTING,
+                    request_text,
+                    max_attempts,
+                    artifact_validator=lambda result: (
+                        _verify_task_completeness(result, task)
+                    ),
+                )
+
+                _validate_task_changes(
+                    changes,
+                    request,
+                    task,
+                )
+
+                # Persist only after the task output has passed validation.
+                orch.record_task_checkpoint(
+                    project_id,
+                    task_id=task.id,
+                    task_index=task_index,
+                    plan_sha256=plan_sha256,
+                    task_input_sha256=input_sha256,
+                    output_text=canonical_json(changes),
+                )
+
+            # Recovered and newly generated results follow the same path.
+            _apply_task_changes(
                 changes,
-                task,
+                task_scope,
+                task.id,
+                overlay,
+                created_paths,
+                consolidated,
             )
-            
-            if completeness_errors:
-                raise ImplementationFailedError(
-                    f"{task.id} returned incomplete changes: "
-                    + "; ".join(completeness_errors)
-                )
-
-            # Implementer.run() already validates this, but keep
-            # the service boundary defensive.
-            from app.agents.implementer import verify_changes
-
-            errors = verify_changes(changes, request)
-
-            if errors:
-                raise ImplementationFailedError(
-                    f"{task.id} returned invalid changes: "
-                    + "; ".join(errors)
-                )
-
-            allowed_create = set(task_scope.files_to_create)
-            allowed_update = set(task_scope.files_to_update)
-
-            for operation in changes.changes:
-                path = operation.path
-
-                if operation.operation == "create":
-                    if path not in allowed_create:
-                        raise ImplementationFailedError(
-                            f"{task.id} attempted unauthorized create: "
-                            f"{path}"
-                        )
-
-                    created_paths.add(path)
-
-                elif operation.operation == "update":
-                    if path not in allowed_update:
-                        raise ImplementationFailedError(
-                            f"{task.id} attempted unauthorized update: "
-                            f"{path}"
-                        )
-
-                # Keep the latest complete file content.
-                overlay[path] = operation.content
-
-                # A file created earlier remains a create operation
-                # in the consolidated final changeset.
-                final_operation = (
-                    "create"
-                    if path in created_paths
-                    else "update"
-                )
-
-                consolidated[path] = FileOperation(
-                    operation=final_operation,
-                    path=path,
-                    content=operation.content,
-                )
 
         final_changes = ChangeSet(
             changes=list(consolidated.values())
