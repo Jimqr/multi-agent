@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from app.backends.schemas import (
     ChangeSet,
     CheckResult,
@@ -180,3 +182,39 @@ def test_filesystem_rolls_back_if_state_transition_fails(
     assert not (project_root / "hello.txt").exists()
     assert store.load_state(PROJECT).stage is Stage.AWAITING_MERGE_APPROVAL
 
+
+def test_concurrent_merges_allow_only_one_success(merge_env):
+    orch, store, approvals, project_root = merge_env
+
+    approve_gate(approvals, "merge")
+
+    db_path = store.path
+    barrier = Barrier(2)
+
+    def attempt_merge():
+        # Each worker must have its own SQLite connection.
+        worker_store = Store(db_path)
+        try:
+            worker_orch = Orchestrator(worker_store, approvals)
+
+            barrier.wait()
+
+            try:
+                merge_project(worker_orch, PROJECT, project_root)
+                return "merged"
+            except MergeFailedError:
+                return "rejected"
+        finally:
+            worker_store.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            lambda _: attempt_merge(),
+            range(2),
+        ))
+
+    assert results.count("merged") == 1
+    assert results.count("rejected") == 1
+
+    assert store.load_state(PROJECT).stage is Stage.MERGED
+    assert (project_root / "hello.txt").read_text() == "Hello, world!\n"
