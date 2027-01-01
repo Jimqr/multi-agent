@@ -1,6 +1,6 @@
 
 import json
-
+import time
 import pytest
 
 from app.control.audit import AuditEvent, sha256_text
@@ -10,6 +10,7 @@ from app.control.state import ProjectState, Stage
 from app.control.store import (
     CheckpointConflictError,
     ConcurrencyError,
+    LeaseLostError,
     Store,
 )
 from concurrent.futures import ThreadPoolExecutor
@@ -267,3 +268,34 @@ def test_simultaneous_checkpoint_writers(tmp_path):
 
     finally:
         verify_store.close()
+        
+def test_expired_worker_cannot_record_task_checkpoint(tmp_path):
+    store, orch = make_orchestrator(tmp_path / "test.db")
+
+    try:
+        old_lease = store.acquire_stage_lease(
+            PROJECT_ID,
+            Stage.IMPLEMENTING,
+            ttl_seconds=0.05,
+        )
+        old_worker = orch.with_lease(old_lease)
+
+        time.sleep(0.08)
+
+        new_lease = store.acquire_stage_lease(
+            PROJECT_ID,
+            Stage.IMPLEMENTING,
+        )
+
+        with pytest.raises(LeaseLostError):
+            record(old_worker)
+
+        assert orch.get_task_checkpoints(
+            PROJECT_ID,
+            PLAN_HASH,
+        ) == []
+
+        store.verify_stage_lease(new_lease)
+
+    finally:
+        store.close()
