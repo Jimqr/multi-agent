@@ -1,5 +1,6 @@
 import importlib.util
 
+import time
 import pytest
 
 from app.backends.fake import FakeBackend
@@ -152,3 +153,38 @@ def test_run_project_symlink_root_is_rejected(tmp_path):
 
     with pytest.raises(RunnerError, match="symlink"):
         TestRunner().run_project(link)
+
+def test_timeout_kills_child_processes(tmp_path):
+    marker = tmp_path / "child_survived.txt"
+
+    child_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "time.sleep(1.5)\n"
+        f"Path({str(marker)!r}).write_text('survived')\n"
+    )
+
+    test_code = (
+        "import subprocess\n"
+        "import sys\n"
+        "import time\n"
+        "\n"
+        "def test_spawn_child():\n"
+        "    subprocess.Popen([sys.executable, '-c', "
+        f"{child_code!r}])\n"
+        "    time.sleep(30)\n"
+    )
+
+    changes = _cs(
+        ("create", "tests/test_child.py", test_code)
+    )
+
+    result = TestRunner(timeout=0.5).run(changes)
+
+    assert result.status == "timeout"
+
+    # Allow enough time for the child to write its marker
+    # if it survived the timeout.
+    time.sleep(2)
+
+    assert not marker.exists()

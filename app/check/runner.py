@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -112,30 +113,70 @@ class TestRunner:
         except OSError as e:
             raise ChangeApplicationError(f"cannot write {rel}: {e}") from e
 
+
     def _execute(self, root: Path) -> CheckResult:
-        env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
+        env = {
+            k: os.environ[k]
+            for k in ENV_ALLOWLIST
+            if k in os.environ
+        }
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+    
         cmd = [
-            sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider",
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=short",
+            "-p",
+            "no:cacheprovider",
         ]
+    
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=root,
                 env=env,
-                capture_output=True,
-                timeout=self.timeout,
-                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired as e:
-            return self._result("timeout", None, e.stdout, e.stderr)
-        except OSError as e:
-            raise RunnerError(f"could not start pytest: {e}") from e
-
+    
+            try:
+                stdout, stderr = proc.communicate(
+                    timeout=self.timeout
+                )
+    
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    
+                stdout, stderr = proc.communicate()
+    
+                return self._result(
+                    "timeout",
+                    None,
+                    stdout,
+                    stderr,
+                )
+    
+        except OSError as exc:
+            raise RunnerError(
+                f"could not start pytest: {exc}"
+            ) from exc
+    
         status = "passed" if proc.returncode == 0 else "failed"
-        return self._result(status, proc.returncode, proc.stdout, proc.stderr)
-
+    
+        return self._result(
+            status,
+            proc.returncode,
+            stdout,
+            stderr,
+        )
+    
     def _result(self, status, exit_code, out, err) -> CheckResult:
         out_text, out_cut = _clip(_as_text(out), self.max_output_chars)
         err_text, err_cut = _clip(_as_text(err), self.max_output_chars)
