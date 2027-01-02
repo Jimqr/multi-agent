@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 
-from app.agents.planner import PlannerArtifact
 from app.agents.requirements import RequirementsArtifact
 from app.agents.schemas import AgentInput
 from app.backends.schemas import canonical_json

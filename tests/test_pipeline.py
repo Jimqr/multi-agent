@@ -398,13 +398,13 @@ def test_pipeline_heartbeat_renews_lease_during_long_operation(
     ):
         # Longer than the original lease TTL.
         time.sleep(0.8)
-    
+
         orch_arg.submit(
             project_id,
             Stage.AWAITING_SCOPE_APPROVAL,
             '{"summary":"requirements"}',
         )
-        
+
     monkeypatch.setattr(
         "app.control.pipeline.plan_requirements",
         slow_requirements,
@@ -504,3 +504,86 @@ def test_pipeline_rejects_stage_transition_after_lease_takeover(
     # The new worker must retain ownership.
     assert len(new_lease_holder) == 1
     store.verify_stage_lease(new_lease_holder[0])
+
+def test_pipeline_cancels_stage_when_heartbeat_fails(
+    env,
+    monkeypatch,
+):
+    orch, store, _, project_root = env
+
+    orch.advance(PROJECT, Stage.PLANNING)
+
+    stage_started = threading.Event()
+    cancellation_observed = threading.Event()
+    new_lease_holder = []
+
+    pipeline = make_pipeline(
+        orch,
+        project_root,
+        lease_ttl_seconds=0.3,
+    )
+
+    def force_lease_takeover(
+        heartbeat_store,
+        old_lease,
+        ttl_seconds=60,
+    ):
+        time.sleep(0.25)
+
+        second_store = Store(store.path)
+
+        try:
+            new_lease = second_store.acquire_stage_lease(
+                PROJECT,
+                Stage.PLANNING,
+                ttl_seconds=60,
+            )
+            new_lease_holder.append(new_lease)
+        finally:
+            second_store.close()
+
+        raise LeaseLostError("Simulated heartbeat lease loss")
+
+    monkeypatch.setattr(
+        "app.control.pipeline.Store.renew_stage_lease",
+        force_lease_takeover,
+    )
+
+    async def slow_requirements(
+        orch_arg,
+        agent,
+        project_id,
+        request,
+    ):
+        stage_started.set()
+
+        try:
+            # Remain active until the pipeline cancels this task.
+            await asyncio.Event().wait()
+        finally:
+            cancellation_observed.set()
+
+    monkeypatch.setattr(
+        "app.control.pipeline.plan_requirements",
+        slow_requirements,
+    )
+
+    with pytest.raises(LeaseLostError, match="heartbeat failed"):
+        asyncio.run(
+            pipeline.step(request="Create a sample project")
+        )
+
+    # Confirm that the stage actually started.
+    assert stage_started.is_set()
+
+    # Confirm that heartbeat failure actively cancelled it.
+    assert cancellation_observed.is_set()
+
+    # The project must remain in its original stage.
+    assert store.load_state(PROJECT).stage is Stage.PLANNING
+
+    # The replacement worker must retain ownership.
+    assert len(new_lease_holder) == 1
+    store.verify_stage_lease(new_lease_holder[0])
+
+    store.release_stage_lease(new_lease_holder[0])

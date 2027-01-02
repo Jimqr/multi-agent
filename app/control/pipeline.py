@@ -1,6 +1,6 @@
-
 from __future__ import annotations
 
+import asyncio
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,13 +37,22 @@ class PipelineResult:
 class _LeaseHeartbeat:
     """Renews a stage lease using its own SQLite connection."""
 
-    def __init__(self, store_path: Path, lease, ttl_seconds: float):
+    def __init__(
+        self,
+        store_path: Path,
+        lease,
+        ttl_seconds: float,
+    ):
         self.store_path = store_path
         self.lease = lease
         self.ttl_seconds = ttl_seconds
         self.interval = ttl_seconds / 3
+
         self.stop_event = threading.Event()
+        self.failed = asyncio.Event()
         self.error: BaseException | None = None
+        self.loop = asyncio.get_running_loop()
+
         self.thread = threading.Thread(
             target=self._run,
             name=f"lease-heartbeat-{lease.project_id}",
@@ -54,7 +63,6 @@ class _LeaseHeartbeat:
         heartbeat_store = None
 
         try:
-            # This connection is created, used, and closed in this thread.
             heartbeat_store = Store(self.store_path)
 
             while not self.stop_event.wait(self.interval):
@@ -66,6 +74,9 @@ class _LeaseHeartbeat:
         except BaseException as exc:
             self.error = exc
 
+            # Notify the event loop safely from this thread.
+            self.loop.call_soon_threadsafe(self.failed.set)
+
         finally:
             if heartbeat_store is not None:
                 heartbeat_store.close()
@@ -76,7 +87,6 @@ class _LeaseHeartbeat:
     def stop(self):
         self.stop_event.set()
         self.thread.join()
-
 
 class DevelopmentPipeline:
     """Coordinates development services under an exclusive stage lease.
@@ -151,21 +161,21 @@ class DevelopmentPipeline:
 
     def _find_stage_evidence(self, orch, target, *required_keys):
         events = orch.read_events(self.project_id)
-    
+
         for event in reversed(events):
             if event.get("event_type") != "stage_changed":
                 continue
-    
+
             payload = event.get("payload") or {}
-    
+
             if payload.get("to") != target.value:
                 continue
-    
+
             evidence = payload.get("evidence") or {}
-    
+
             if all(key in evidence for key in required_keys):
                 return evidence
-    
+
         raise RuntimeError(
             f"Missing persisted evidence for stage {target.value}"
         )
@@ -268,7 +278,7 @@ class DevelopmentPipeline:
                 self.project_root,
                 max_attempts=self.max_attempts,
             )
-        
+
             return self._result("implementation_completed")
 
         if state.stage is Stage.REVIEWING:
@@ -361,22 +371,68 @@ class DevelopmentPipeline:
             self.lease_ttl_seconds,
         )
 
+        operation_task = None
+        heartbeat_task = None
         operation_error = None
 
         try:
             heartbeat.start()
 
-            result = await self._execute_stage(
-                state,
-                worker_orch,
-                request,
+            operation_task = asyncio.create_task(
+                self._execute_stage(
+                    state,
+                    worker_orch,
+                    request,
+                )
             )
+
+            heartbeat_task = asyncio.create_task(
+                heartbeat.failed.wait()
+            )
+
+            done, _ = await asyncio.wait(
+                {operation_task, heartbeat_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if heartbeat_task in done and heartbeat.error is not None:
+                operation_task.cancel()
+
+                try:
+                    await operation_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    # Lease loss takes precedence over stage failure.
+                    pass
+
+                raise LeaseLostError(
+                    f"Stage lease heartbeat failed: {heartbeat.error}"
+                )
+
+            result = await operation_task
 
         except BaseException as error:
             operation_error = error
             raise
 
         finally:
+            if operation_task is not None and not operation_task.done():
+                operation_task.cancel()
+
+                try:
+                    await operation_task
+                except BaseException:
+                    pass
+
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+
             if heartbeat.thread.is_alive():
                 heartbeat.stop()
 
