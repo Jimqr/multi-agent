@@ -494,10 +494,11 @@ class FileSystemBackend:
                     raise StagingError(
                         f"invalid backup data for {normalized}"
                     )
-                    if not target.parent.is_dir():
-                        raise StagingError(
-            f"recovery parent directory is missing: {target.parent}"
-        )
+
+                if not target.parent.is_dir():
+                    raise StagingError(
+                        f"recovery parent directory is missing: {target.parent}"
+                    )
 
             targets.append((normalized, target, backup))
 
