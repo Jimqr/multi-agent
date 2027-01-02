@@ -3,7 +3,9 @@ import json
 
 import time
 import pytest
+import threading
 
+from app.control.store import LeaseLostError
 from app.backends.schemas import (
     ChangeSet,
     CheckResult,
@@ -422,3 +424,83 @@ def test_pipeline_heartbeat_renews_lease_during_long_operation(
         ttl_seconds=60,
     )
     store.release_stage_lease(lease)
+
+def test_pipeline_rejects_stage_transition_after_lease_takeover(
+    env,
+    monkeypatch,
+):
+    orch, store, _, project_root = env
+
+    orch.advance(PROJECT, Stage.PLANNING)
+
+    takeover_done = threading.Event()
+    new_lease_holder = []
+
+    pipeline = make_pipeline(
+        orch,
+        project_root,
+        lease_ttl_seconds=0.3,
+    )
+
+    def force_lease_takeover(
+        heartbeat_store,
+        old_lease,
+        ttl_seconds=60,
+    ):
+        # Allow the original lease to expire.
+        time.sleep(0.25)
+
+        # A separate worker takes ownership.
+        second_store = Store(store.path)
+
+        try:
+            new_lease = second_store.acquire_stage_lease(
+                PROJECT,
+                Stage.PLANNING,
+                ttl_seconds=60,
+            )
+            new_lease_holder.append(new_lease)
+        finally:
+            second_store.close()
+
+        takeover_done.set()
+
+        raise LeaseLostError("Simulated heartbeat lease loss")
+
+    monkeypatch.setattr(
+        "app.control.pipeline.Store.renew_stage_lease",
+        force_lease_takeover,
+    )
+
+    async def slow_requirements(
+        orch_arg,
+        agent,
+        project_id,
+        request,
+    ):
+        # Wait until another worker owns the stage.
+        assert takeover_done.wait(timeout=3)
+
+        # The old worker must not be able to commit.
+        orch_arg.submit(
+            project_id,
+            Stage.AWAITING_SCOPE_APPROVAL,
+            '{"summary":"requirements"}',
+        )
+
+    monkeypatch.setattr(
+        "app.control.pipeline.plan_requirements",
+        slow_requirements,
+    )
+
+    with pytest.raises(LeaseLostError):
+        asyncio.run(
+            pipeline.step(request="Create a sample project")
+        )
+
+    # The stale worker must not advance the project.
+    assert store.load_state(PROJECT).stage is Stage.PLANNING
+
+    # The new worker must retain ownership.
+    assert len(new_lease_holder) == 1
+    store.verify_stage_lease(new_lease_holder[0])
